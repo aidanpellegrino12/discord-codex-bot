@@ -242,6 +242,25 @@ class BotCommandTests(unittest.TestCase):
         self.assertEqual(len(plan.steps), len(bot.DEFAULT_PLAN_STEP_TITLES))
         self.assertTrue((plan_dir / "plan.json").exists())
 
+    def test_normalize_plan_title_collapses_whitespace_and_defaults(self):
+        self.assertEqual(
+            bot.normalize_plan_title("  Clean   up plan creation\n\nmore details later"),
+            "Clean up plan creation",
+        )
+        self.assertEqual(bot.normalize_plan_title(" \n\t "), "Untitled plan")
+
+    def test_build_plan_thread_name_uses_timestamp_and_slug(self):
+        plan = bot.PlanState(
+            id="plan-20260426-182019-clean-up-the-plan-creation-system-specif",
+            title="clean up the plan creation system, specifically better naming and deployment str",
+            task="task",
+        )
+
+        thread_name = bot.build_plan_thread_name(plan)
+
+        self.assertTrue(thread_name.startswith("plan-20260426-182019-clean-up-the-plan-creation-system"))
+        self.assertLessEqual(len(thread_name), bot.DISCORD_THREAD_NAME_MAX_LENGTH)
+
     def test_list_plan_states_returns_newest_first(self):
         workdir = self.make_workspace()
         older = bot.PlanState(id="plan-old", title="Old", task="old", updated_at="2026-04-25 10:00:00")
@@ -359,6 +378,56 @@ class BotCommandTests(unittest.TestCase):
         self.assertTrue(progress_updates)
         self.assertIn("Plan run progress", progress_updates[0])
 
+    @patch("bot.time.sleep")
+    @patch("bot.get_repo_snapshot")
+    @patch("bot.run_codex_prompt")
+    def test_run_plan_until_complete_retries_running_step_until_done(
+        self,
+        mock_run_codex_prompt,
+        mock_get_repo_snapshot,
+        _,
+    ):
+        workdir = self.make_workspace()
+        plan, _ = bot.create_stored_plan(workdir, "Improve Discord tracking")
+        mock_get_repo_snapshot.return_value = "snapshot"
+        mock_run_codex_prompt.side_effect = [
+            json.dumps(
+                {
+                    "step_status": "running",
+                    "work_completed": "started implementation",
+                    "files_changed": ["bot.py"],
+                    "tests_run": [],
+                    "blockers": [],
+                    "usage_notes": "",
+                    "next_step_recommendation": "continue implementation",
+                }
+            ),
+            json.dumps(
+                {
+                    "step_status": "done",
+                    "work_completed": "finished implementation",
+                    "files_changed": ["bot.py"],
+                    "tests_run": ["just test"],
+                    "blockers": [],
+                    "usage_notes": "",
+                    "next_step_recommendation": "move to tests",
+                }
+            ),
+        ]
+
+        with patch.object(bot, "CODEX_WORKDIR", str(workdir)):
+            bot.run_plan_until_complete(
+                plan.id,
+                max_minutes=1,
+                interval_seconds=1,
+                max_iterations=2,
+            )
+            loaded, _ = bot.load_plan_by_id(workdir, plan.id)
+
+        self.assertEqual(mock_run_codex_prompt.call_count, 2)
+        self.assertEqual(loaded.steps[0].status, "done")
+        self.assertEqual(loaded.steps[0].notes, "finished implementation")
+
     @patch("bot.get_repo_snapshot")
     @patch("bot.run_codex_prompt")
     def test_run_plan_until_complete_blocks_on_usage_limit(self, mock_run_codex_prompt, mock_get_repo_snapshot):
@@ -374,6 +443,23 @@ class BotCommandTests(unittest.TestCase):
         self.assertEqual(loaded.status, "blocked")
         self.assertEqual(loaded.steps[0].status, "blocked")
         self.assertIn("usage limit detected", summary)
+
+    @patch("bot.get_repo_snapshot")
+    @patch("bot.run_codex_prompt")
+    def test_run_plan_until_complete_blocks_on_timeout(self, mock_run_codex_prompt, mock_get_repo_snapshot):
+        workdir = self.make_workspace()
+        plan, _ = bot.create_stored_plan(workdir, "Improve Discord tracking")
+        mock_get_repo_snapshot.return_value = "snapshot"
+        mock_run_codex_prompt.return_value = "Codex timed out after 60 seconds."
+
+        with patch.object(bot, "CODEX_WORKDIR", str(workdir)):
+            summary = bot.run_plan_until_complete(plan.id, max_minutes=1, interval_seconds=1, max_iterations=1)
+            loaded, _ = bot.load_plan_by_id(workdir, plan.id)
+
+        self.assertEqual(loaded.status, "blocked")
+        self.assertEqual(loaded.steps[0].status, "blocked")
+        self.assertIn("larger interval", loaded.steps[0].notes)
+        self.assertIn("timed out on step-01", summary)
 
     def test_run_plan_delegate_adds_note_and_marks_running(self):
         workdir = self.make_workspace()
@@ -525,6 +611,13 @@ class BotCommandTests(unittest.TestCase):
         self.assertIn("AGENTS.md", context)
         self.assertIn("docs/codex/code_review.md", context)
         self.assertIn("docs/codex/plan-template.md", context)
+
+    def test_load_project_instructions_includes_command_reference(self):
+        instructions = bot.load_project_instructions()
+
+        self.assertIn("Bot Command Reference", instructions)
+        self.assertIn("!plan-create <task>", instructions)
+        self.assertIn("!plan-run <plan-id>", instructions)
 
     @patch("bot.get_repo_snapshot")
     def test_build_loop_iteration_prompt_requests_json_only(self, mock_snapshot):

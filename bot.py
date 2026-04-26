@@ -35,6 +35,7 @@ PLAN_RUN_DEFAULT_INTERVAL_SECONDS = int(os.getenv("PLAN_RUN_DEFAULT_INTERVAL_SEC
 PLAN_RUN_MAX_ITERATIONS = int(os.getenv("PLAN_RUN_MAX_ITERATIONS", "8"))
 
 INSTRUCTIONS_FILE = "project_instructions.md"
+COMMAND_REFERENCE_FILE = "docs/bot-command-reference.md"
 AGENTS_FILE = "AGENTS.md"
 CODE_REVIEW_FILE = "docs/codex/code_review.md"
 PLAN_TEMPLATE_FILE = "docs/codex/plan-template.md"
@@ -50,6 +51,9 @@ MIN_FINALIZATION_SECONDS = 10
 LOOP_RUN_RETENTION = 8
 USAGE_SNAPSHOT_RETENTION = 50
 PROGRESS_BAR_WIDTH = 20
+PLAN_TITLE_MAX_LENGTH = 80
+PLAN_SLUG_MAX_LENGTH = 40
+DISCORD_THREAD_NAME_MAX_LENGTH = 100
 DEFAULT_PLAN_STEP_TITLES = [
     "Inspect current implementation",
     "Implement scoped changes",
@@ -429,13 +433,27 @@ def create_loop_run_dir(workdir: Path) -> Path:
     return run_dir
 
 
-def slugify_plan_title(title: str) -> str:
+def normalize_plan_title(task: str) -> str:
+    first_line = next((line.strip() for line in task.splitlines() if line.strip()), "")
+    title = re.sub(r"\s+", " ", first_line).strip()
+    return title[:PLAN_TITLE_MAX_LENGTH].rstrip() or "Untitled plan"
+
+
+def slugify_plan_title(title: str, max_length: int = PLAN_SLUG_MAX_LENGTH) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
-    return slug[:40] or "plan"
+    return slug[:max_length].strip("-") or "plan"
 
 
 def create_plan_id(title: str) -> str:
     return f"plan-{time.strftime('%Y%m%d-%H%M%S')}-{slugify_plan_title(title)}"
+
+
+def build_plan_thread_name(plan_state: PlanState) -> str:
+    timestamp = plan_state.id.replace("plan-", "", 1).split("-", 2)[:2]
+    short_id = "-".join(timestamp) if len(timestamp) == 2 else plan_state.id.replace("plan-", "", 1)[:15]
+    slug = slugify_plan_title(plan_state.title, max_length=48)
+    thread_name = f"plan-{short_id}-{slug}"
+    return thread_name[:DISCORD_THREAD_NAME_MAX_LENGTH].strip("-") or "plan"
 
 
 def get_plan_dir(workdir: Path, plan_id: str) -> Path:
@@ -712,7 +730,7 @@ def load_plan_by_id(workdir: Path, plan_id: str) -> tuple[PlanState, Path]:
 
 
 def create_default_plan(task: str) -> PlanState:
-    title = task.strip().splitlines()[0][:80] or "Untitled plan"
+    title = normalize_plan_title(task)
     plan_id = create_plan_id(title)
     steps = [
         PlanStep(
@@ -876,6 +894,13 @@ def parse_plan_step_result(raw_result: str) -> dict:
     }
 
 
+def format_plan_step_timeout_note(timeout_seconds: int) -> str:
+    return (
+        f"Codex timed out after {timeout_seconds} seconds. "
+        "Rerun `!plan-run` with a larger interval or more total minutes."
+    )
+
+
 def format_plan_run_progress(
     plan_state: PlanState,
     active_step: Optional[PlanStep],
@@ -984,6 +1009,7 @@ def run_plan_until_complete(
         write_loop_artifact(iteration_dir, "parsed-result.json", json.dumps(parsed, indent=2))
         write_loop_artifact(iteration_dir, "usage.json", json.dumps(asdict(usage_snapshot), indent=2))
 
+        codex_result_status = classify_codex_result(raw_result)
         active_step.notes = parsed["work_completed"] or parsed["next_step_recommendation"]
         active_step.last_run_id = run_id
 
@@ -992,6 +1018,16 @@ def run_plan_until_complete(
             active_step.notes = "Usage or rate limit detected. Check Codex settings > Usage."
             plan_state.status = "blocked"
             stop_reason = f"usage limit detected; see {usage_path}"
+        elif codex_result_status == "timed_out":
+            active_step.status = "blocked"
+            active_step.notes = format_plan_step_timeout_note(timeout)
+            plan_state.status = "blocked"
+            stop_reason = f"timed out on {active_step.id}"
+        elif codex_result_status == "failed":
+            active_step.status = "failed"
+            active_step.notes = raw_result.strip() or "Codex failed before returning a structured step update."
+            plan_state.status = "blocked"
+            stop_reason = f"failed on {active_step.id}"
         elif parsed["blockers"] or parsed["step_status"] == "blocked":
             active_step.status = "blocked"
             active_step.notes = "; ".join(parsed["blockers"]) or parsed["work_completed"]
@@ -1015,10 +1051,13 @@ def run_plan_until_complete(
 
         if plan_state.status == "blocked":
             break
-        if active_step.status != "done":
-            break
         if time.time() + interval_seconds >= deadline:
             stop_reason = "time limit reached"
+            break
+        if active_step.status == "running":
+            time.sleep(interval_seconds)
+            continue
+        if active_step.status != "done":
             break
         time.sleep(interval_seconds)
 
@@ -1762,7 +1801,14 @@ def load_project_instructions() -> str:
         return "No project instructions file found."
 
     with open(INSTRUCTIONS_FILE, "r", encoding="utf-8") as f:
-        return f.read()
+        instructions = f.read()
+
+    if os.path.exists(COMMAND_REFERENCE_FILE):
+        with open(COMMAND_REFERENCE_FILE, "r", encoding="utf-8") as f:
+            command_reference = f.read()
+        instructions = "\n\n# Provided Bot Command Reference\n\n" + instructions + "\n\n" + command_reference
+
+    return instructions
 
 
 def ask_ollama(user_message: str) -> str:
@@ -1854,7 +1900,7 @@ async def maybe_create_plan_thread(channel, plan_state: PlanState) -> object:
     if not PLAN_CREATE_CHANNELS or not hasattr(channel, "create_thread"):
         return channel
 
-    thread_name = f"plan-{plan_state.id.replace('plan-', '')[:24]}"
+    thread_name = build_plan_thread_name(plan_state)
     try:
         return await channel.create_thread(name=thread_name)
     except Exception:

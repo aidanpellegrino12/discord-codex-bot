@@ -24,6 +24,7 @@ If `just` is unavailable, run tests directly:
 - [bot.py](bot.py) contains the Discord client, Ollama calls, Codex command construction, loop state model, and workspace cleanup.
 - [test_bot.py](test_bot.py) contains the unit tests for command parsing, prompt building, loop state, and workspace helpers.
 - [project_instructions.md](project_instructions.md) is the system prompt for normal `!ask`/mention responses.
+- [docs/bot-command-reference.md](docs/bot-command-reference.md) is appended to `!ask` context so the bot can explain its own commands.
 - [docs/codex/task-brief-template.md](docs/codex/task-brief-template.md) is the preferred shape for new implementation requests.
 - [docs/codex/code_review.md](docs/codex/code_review.md) is the checklist for reviewing changes before committing.
 
