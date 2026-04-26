@@ -8,6 +8,7 @@ import subprocess
 import shutil
 import tempfile
 import time
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from dotenv import load_dotenv
 from typing import Callable, Optional
@@ -29,8 +30,122 @@ FINAL_REPORT_TIMEOUT_SECONDS = int(os.getenv("FINAL_REPORT_TIMEOUT_SECONDS", "30
 
 INSTRUCTIONS_FILE = "project_instructions.md"
 DISCORD_MESSAGE_LIMIT = 1900
-TOP_LEVEL_ENTRIES_LIMIT = 20
+TOP_LEVEL_ENTRIES_LIMIT = 12
 LOOP_STATE_DIRNAME = ".codex-loop"
+TEST_WORKSPACE_DIRNAME = ".test-workspaces"
+LOOP_CONTEXT_ITERATION_LIMIT = 3
+MIN_LOOP_ITERATION_TIMEOUT_SECONDS = 20
+MIN_FINALIZATION_SECONDS = 10
+LOOP_RUN_RETENTION = 8
+
+
+@dataclass
+class LoopIterationState:
+    number: int
+    seconds_remaining: int
+    timeout_seconds: int
+    repo_snapshot: str
+    prompt: str
+    status: str = "pending"
+    result: str = ""
+    work_completed: str = ""
+    blockers: list[str] = field(default_factory=list)
+    next_action: str = ""
+    validation_status: str = "not_run"
+    validation_command: str = ""
+    started_at: str = field(default_factory=lambda: time.strftime("%Y-%m-%d %H:%M:%S"))
+    completed_at: Optional[str] = None
+
+    def summary_payload(self) -> dict:
+        return {
+            "iteration": self.number,
+            "status": self.status,
+            "work_completed": self.work_completed,
+            "blockers": self.blockers,
+            "next_action": self.next_action,
+            "validation_status": self.validation_status,
+            "validation_command": self.validation_command,
+        }
+
+    def to_progress_entry(self) -> str:
+        if self.work_completed or self.blockers or self.next_action:
+            lines = [f"Iteration {self.number} [{self.status}]"]
+            lines.append(f"Work completed: {self.work_completed or 'None recorded.'}")
+            lines.append(f"Blockers: {'; '.join(self.blockers) if self.blockers else 'None'}")
+            lines.append(f"Next action: {self.next_action or 'None recorded.'}")
+            validation = self.validation_status or "not_run"
+            if self.validation_command:
+                validation += f" ({self.validation_command})"
+            lines.append(f"Validation: {validation}")
+            return "\n".join(lines)
+        return f"Iteration {self.number}\n{self.result}"
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "LoopIterationState":
+        return cls(
+            number=int(data["number"]),
+            seconds_remaining=int(data.get("seconds_remaining", 0)),
+            timeout_seconds=int(data.get("timeout_seconds", 0)),
+            repo_snapshot=data.get("repo_snapshot", ""),
+            prompt=data.get("prompt", ""),
+            status=data.get("status", "pending"),
+            result=data.get("result", ""),
+            work_completed=data.get("work_completed", ""),
+            blockers=list(data.get("blockers", [])),
+            next_action=data.get("next_action", ""),
+            validation_status=data.get("validation_status", "not_run"),
+            validation_command=data.get("validation_command", ""),
+            started_at=data.get("started_at") or time.strftime("%Y-%m-%d %H:%M:%S"),
+            completed_at=data.get("completed_at"),
+        )
+
+
+@dataclass
+class LoopRunState:
+    task: str
+    duration_minutes: float
+    interval_seconds: int
+    started_at: str = field(default_factory=lambda: time.strftime("%Y-%m-%d %H:%M:%S"))
+    status: str = "running"
+    iterations: list[LoopIterationState] = field(default_factory=list)
+    final_snapshot: str = ""
+    final_report: str = ""
+    completed_at: Optional[str] = None
+
+    def progress_entries(self) -> list[str]:
+        return [iteration.to_progress_entry() for iteration in self.iterations if iteration.result]
+
+    def progress_journal(self) -> str:
+        return "\n\n".join(self.progress_entries())
+
+    def context_payload(self, limit: int = LOOP_CONTEXT_ITERATION_LIMIT) -> dict:
+        recent_iterations = self.iterations[-limit:]
+        blockers: list[str] = []
+        for iteration in recent_iterations:
+            blockers.extend(iteration.blockers)
+
+        unique_blockers = list(dict.fromkeys(blockers))
+        return {
+            "recent_iterations": [iteration.summary_payload() for iteration in recent_iterations],
+            "active_blockers": unique_blockers[:5],
+            "last_completed_action": recent_iterations[-1].work_completed if recent_iterations else "",
+            "recommended_next_action": recent_iterations[-1].next_action if recent_iterations else "",
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "LoopRunState":
+        iterations = [LoopIterationState.from_dict(item) for item in data.get("iterations", [])]
+        return cls(
+            task=data.get("task", ""),
+            duration_minutes=float(data.get("duration_minutes", 0)),
+            interval_seconds=int(data.get("interval_seconds", 0)),
+            started_at=data.get("started_at") or time.strftime("%Y-%m-%d %H:%M:%S"),
+            status=data.get("status", "running"),
+            iterations=iterations,
+            final_snapshot=data.get("final_snapshot", ""),
+            final_report=data.get("final_report", ""),
+            completed_at=data.get("completed_at"),
+        )
 
 
 def split_for_discord(text: str, limit: int = DISCORD_MESSAGE_LIMIT) -> list[str]:
@@ -67,6 +182,76 @@ def ensure_loop_state_dir(workdir: Path) -> Path:
     return state_dir
 
 
+def ensure_test_workspace_dir(workdir: Path) -> Path:
+    test_dir = workdir / TEST_WORKSPACE_DIRNAME
+    test_dir.mkdir(exist_ok=True)
+    return test_dir
+
+
+def remove_directory(path: Path) -> bool:
+    if not path.exists():
+        return False
+
+    for child in sorted(path.rglob("*"), reverse=True):
+        if child.is_file() or child.is_symlink():
+            child.unlink(missing_ok=True)
+        elif child.is_dir():
+            child.rmdir()
+
+    path.rmdir()
+    return True
+
+
+def prune_loop_runs(workdir: Path, retain_count: int = LOOP_RUN_RETENTION) -> int:
+    state_dir = ensure_loop_state_dir(workdir)
+    run_dirs = sorted((path for path in state_dir.iterdir() if path.is_dir()), key=lambda path: path.name)
+    removed = 0
+
+    for path in run_dirs[:-retain_count]:
+        try:
+            if remove_directory(path):
+                removed += 1
+        except OSError:
+            continue
+
+    return removed
+
+
+def cleanup_workspace_artifacts(workdir: Path) -> dict[str, int]:
+    removed_test_workspaces = 0
+    removed_loop_runs = prune_loop_runs(workdir)
+    failed_test_workspaces = 0
+
+    legacy_dirs = sorted(
+        (path for path in workdir.rglob("test-workdir*") if path.is_dir()),
+        key=lambda path: len(path.parts),
+        reverse=True,
+    )
+    for legacy_dir in legacy_dirs:
+        if legacy_dir.is_dir():
+            try:
+                if remove_directory(legacy_dir):
+                    removed_test_workspaces += 1
+            except OSError:
+                failed_test_workspaces += 1
+
+    test_workspace_dir = workdir / TEST_WORKSPACE_DIRNAME
+    if test_workspace_dir.exists():
+        for child in test_workspace_dir.iterdir():
+            if child.is_dir():
+                try:
+                    if remove_directory(child):
+                        removed_test_workspaces += 1
+                except OSError:
+                    failed_test_workspaces += 1
+
+    return {
+        "removed_test_workspaces": removed_test_workspaces,
+        "pruned_loop_runs": removed_loop_runs,
+        "failed_test_workspaces": failed_test_workspaces,
+    }
+
+
 def create_loop_run_dir(workdir: Path) -> Path:
     state_dir = ensure_loop_state_dir(workdir)
     timestamp = time.strftime("%Y%m%d-%H%M%S")
@@ -78,6 +263,7 @@ def create_loop_run_dir(workdir: Path) -> Path:
         run_dir = state_dir / f"run-{timestamp}-{suffix}"
 
     run_dir.mkdir()
+    prune_loop_runs(workdir)
     return run_dir
 
 
@@ -87,6 +273,55 @@ def write_loop_artifact(run_dir: Path, filename: str, content: str) -> None:
 
 def write_loop_metadata(run_dir: Path, metadata: dict) -> None:
     (run_dir / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+
+
+def write_loop_state(run_dir: Path, state: LoopRunState) -> None:
+    (run_dir / "state.json").write_text(json.dumps(asdict(state), indent=2), encoding="utf-8")
+
+
+def load_loop_state(run_dir: Path) -> LoopRunState:
+    state_path = run_dir / "state.json"
+    if state_path.exists():
+        return LoopRunState.from_dict(json.loads(state_path.read_text(encoding="utf-8")))
+
+    metadata_path = run_dir / "metadata.json"
+    metadata: dict = {}
+    if metadata_path.exists():
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+
+    iterations: list[LoopIterationState] = []
+    for result_path in sorted(run_dir.glob("iteration-*-result.txt")):
+        match = re.match(r"iteration-(\d+)-result\.txt$", result_path.name)
+        if not match:
+            continue
+        iteration_number = int(match.group(1))
+        snapshot_path = run_dir / f"iteration-{iteration_number:02d}-snapshot.txt"
+        iterations.append(
+            LoopIterationState(
+                number=iteration_number,
+                seconds_remaining=0,
+                timeout_seconds=0,
+                repo_snapshot=snapshot_path.read_text(encoding="utf-8") if snapshot_path.exists() else "",
+                prompt="",
+                status="completed",
+                result=result_path.read_text(encoding="utf-8"),
+            )
+        )
+
+    final_snapshot_path = run_dir / "final-snapshot.txt"
+    final_report_path = run_dir / "final-report.txt"
+    status = "completed" if final_report_path.exists() else "running"
+    return LoopRunState(
+        task=metadata.get("task", ""),
+        duration_minutes=float(metadata.get("duration_minutes", 0)),
+        interval_seconds=int(metadata.get("interval_seconds", 0)),
+        started_at=metadata.get("started_at") or time.strftime("%Y-%m-%d %H:%M:%S"),
+        status=status,
+        iterations=iterations,
+        final_snapshot=final_snapshot_path.read_text(encoding="utf-8") if final_snapshot_path.exists() else "",
+        final_report=final_report_path.read_text(encoding="utf-8") if final_report_path.exists() else "",
+        completed_at=metadata.get("completed_at"),
+    )
 
 
 def build_codex_command(output_file: Optional[str] = None) -> list[str]:
@@ -151,6 +386,116 @@ def get_repo_snapshot(workdir: Path) -> str:
         snapshot_lines.append(git_stderr or "Git status unavailable.")
 
     return "\n".join(snapshot_lines)
+
+
+def classify_codex_result(raw_result: str) -> str:
+    if raw_result.startswith("Codex timed out after"):
+        return "timed_out"
+    if raw_result.startswith("Codex error") or raw_result.startswith("Python cannot find Codex CLI"):
+        return "failed"
+    if raw_result.startswith("Missing ") or raw_result.startswith("Codex work directory does not exist"):
+        return "failed"
+    if "STDERR:" in raw_result:
+        return "failed"
+    return "completed"
+
+
+def normalize_text_list(value: object) -> list[str]:
+    if isinstance(value, str):
+        return [value.strip()] if value.strip() else []
+    if isinstance(value, list):
+        return [str(item).strip() for item in value if str(item).strip()]
+    return []
+
+
+def extract_json_object(text: str) -> Optional[dict]:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+
+    try:
+        data = json.loads(cleaned)
+        if isinstance(data, dict):
+            return data
+    except json.JSONDecodeError:
+        pass
+
+    match = re.search(r"\{.*\}", cleaned, re.DOTALL)
+    if not match:
+        return None
+
+    try:
+        data = json.loads(match.group(0))
+    except json.JSONDecodeError:
+        return None
+
+    return data if isinstance(data, dict) else None
+
+
+def parse_structured_iteration_result(raw_result: str) -> Optional[dict]:
+    parsed = extract_json_object(raw_result)
+    if parsed:
+        return parsed
+
+    sections = {
+        "work_completed": "",
+        "blockers": [],
+        "next_action": "",
+        "validation_status": "not_run",
+        "validation_command": "",
+    }
+
+    patterns = {
+        "work_completed": r"1\.\s.*?(?:\n|\r\n)(.*?)(?=\n\s*2\.|\Z)",
+        "blockers": r"2\.\s.*?(?:\n|\r\n)(.*?)(?=\n\s*3\.|\Z)",
+        "next_action": r"3\.\s.*?(?:\n|\r\n)(.*?)(?=\n\s*4\.|\Z)",
+        "validation": r"4\.\s.*?(?:\n|\r\n)(.*?)(?=\Z)",
+    }
+
+    matches_found = False
+    for key, pattern in patterns.items():
+        match = re.search(pattern, raw_result, re.DOTALL)
+        if not match:
+            continue
+        matches_found = True
+        content = match.group(1).strip()
+        if key == "blockers":
+            sections["blockers"] = [line.lstrip("- ").strip() for line in content.splitlines() if line.strip()]
+        elif key == "validation":
+            sections["validation_command"] = content
+        else:
+            sections[key] = content
+
+    return sections if matches_found else None
+
+
+def apply_iteration_result(iteration_state: LoopIterationState, raw_result: str) -> None:
+    iteration_state.result = raw_result
+    iteration_state.status = classify_codex_result(raw_result)
+
+    if iteration_state.status != "completed":
+        iteration_state.work_completed = ""
+        iteration_state.blockers = [raw_result]
+        iteration_state.next_action = "Increase loop duration/interval or inspect the saved artifacts before retrying."
+        iteration_state.validation_status = "not_run"
+        iteration_state.validation_command = ""
+        return
+
+    parsed = parse_structured_iteration_result(raw_result)
+    if not parsed:
+        iteration_state.work_completed = raw_result
+        iteration_state.blockers = []
+        iteration_state.next_action = ""
+        iteration_state.validation_status = "not_run"
+        iteration_state.validation_command = ""
+        return
+
+    iteration_state.work_completed = str(parsed.get("work_completed", "")).strip()
+    iteration_state.blockers = normalize_text_list(parsed.get("blockers", []))
+    iteration_state.next_action = str(parsed.get("next_action", "")).strip()
+    iteration_state.validation_status = str(parsed.get("validation_status", "not_run")).strip() or "not_run"
+    iteration_state.validation_command = str(parsed.get("validation_command", "")).strip()
 
 
 def build_codex_prompt(user_prompt: str, extra_context: str = "") -> str:
@@ -259,9 +604,10 @@ def parse_loop_command(user_text: str) -> tuple[float, int, str]:
 
 
 def get_loop_iteration_timeout(seconds_remaining: int, interval_seconds: int) -> int:
-    reserved_for_finalization = 2
-    available_budget = max(1, seconds_remaining - reserved_for_finalization)
-    return max(1, min(CODEX_TIMEOUT_SECONDS, interval_seconds, available_budget))
+    available_budget = seconds_remaining - MIN_FINALIZATION_SECONDS
+    if available_budget < MIN_LOOP_ITERATION_TIMEOUT_SECONDS:
+        return 0
+    return min(CODEX_TIMEOUT_SECONDS, max(MIN_LOOP_ITERATION_TIMEOUT_SECONDS, min(interval_seconds, available_budget)))
 
 
 def build_fallback_final_report(progress_entries: list[str], final_snapshot: str) -> str:
@@ -281,6 +627,22 @@ def build_fallback_final_report(progress_entries: list[str], final_snapshot: str
             "Run a longer loop duration or a larger interval budget for deeper work, then review the saved artifacts in `.codex-loop/` before the next run.",
         ]
     )
+
+
+def build_progress_entries(iterations: list[LoopIterationState]) -> list[str]:
+    return LoopRunState(task="", duration_minutes=0, interval_seconds=0, iterations=iterations).progress_entries()
+
+
+def build_loop_summary(run_state: LoopRunState, run_dir: Path) -> str:
+    summary_lines = [
+        f"Codex loop finished after {len(run_state.iterations)} iteration(s) over {run_state.duration_minutes} minute(s).",
+        f"Interval: {run_state.interval_seconds} second(s).",
+        f"Run artifacts: {run_dir}",
+        "",
+    ]
+    summary_lines.extend(run_state.progress_entries())
+    summary_lines.extend(["", "Final report", run_state.final_report])
+    return "\n".join(summary_lines)
 
 
 def build_plan_prompt(user_prompt: str, workdir: Path) -> str:
@@ -304,14 +666,13 @@ def run_codex_plan(user_prompt: str) -> str:
 
 def build_loop_iteration_prompt(
     user_prompt: str,
-    run_number: int,
-    seconds_remaining: int,
-    repo_snapshot: str,
-    progress_journal: str,
+    run_state: LoopRunState,
+    iteration_state: LoopIterationState,
 ) -> str:
+    structured_context = json.dumps(run_state.context_payload(), indent=2)
     return build_codex_prompt(
-        f"""Closed-loop work iteration {run_number}.
-Time remaining: about {seconds_remaining} seconds.
+        f"""Closed-loop work iteration {iteration_state.number}.
+Time remaining: about {iteration_state.seconds_remaining} seconds.
 
 Primary task:
 {user_prompt}
@@ -320,14 +681,17 @@ Your job this iteration:
 1. Continue the work if changes are needed.
 2. Inspect the current repo state before acting.
 3. Keep momentum and avoid repeating completed work.
-4. End with a compact status update.
+4. Return JSON only. Do not use markdown fences.
 
-Return exactly these sections:
-1. Work completed this iteration
-2. Current blockers or risks
-3. Recommended next action for the next iteration
-4. Suggested validation to run next""",
-        extra_context=f"{repo_snapshot}\n\nProgress journal so far:\n{progress_journal or '(none yet)'}",
+Return exactly this JSON shape:
+{{
+  "work_completed": "short string",
+  "blockers": ["list of blockers, may be empty"],
+  "next_action": "single next action",
+  "validation_status": "not_run|passed|failed|blocked",
+  "validation_command": "optional command string, may be empty"
+}}""",
+        extra_context=f"{iteration_state.repo_snapshot}\n\nStructured loop state:\n{structured_context}",
     )
 
 
@@ -365,37 +729,47 @@ def run_codex_loop(
 ) -> str:
     deadline = time.time() + duration_minutes * 60
     run_number = 1
-    reports: list[str] = []
-    progress_entries: list[str] = []
     workdir = get_codex_workdir() or Path.cwd()
     run_dir = create_loop_run_dir(workdir)
+    run_state = LoopRunState(
+        task=user_prompt,
+        duration_minutes=duration_minutes,
+        interval_seconds=interval_seconds,
+    )
     write_loop_metadata(
         run_dir,
         {
             "task": user_prompt,
             "duration_minutes": duration_minutes,
             "interval_seconds": interval_seconds,
-            "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "started_at": run_state.started_at,
         },
     )
+    write_loop_state(run_dir, run_state)
 
     while time.time() < deadline:
         seconds_remaining = max(0, int(deadline - time.time()))
+        iteration_timeout = get_loop_iteration_timeout(seconds_remaining, interval_seconds)
+        if iteration_timeout == 0:
+            break
         repo_snapshot = get_repo_snapshot(workdir)
         write_loop_artifact(run_dir, f"iteration-{run_number:02d}-snapshot.txt", repo_snapshot)
-        progress_journal = "\n\n".join(progress_entries)
-        iteration_prompt = build_loop_iteration_prompt(
-            user_prompt,
-            run_number,
-            seconds_remaining,
-            repo_snapshot,
-            progress_journal,
+        iteration_state = LoopIterationState(
+            number=run_number,
+            seconds_remaining=seconds_remaining,
+            timeout_seconds=iteration_timeout,
+            repo_snapshot=repo_snapshot,
+            prompt="",
+            status="running",
         )
-        iteration_timeout = get_loop_iteration_timeout(seconds_remaining, interval_seconds)
-        iteration_result = run_codex_prompt(iteration_prompt, timeout_seconds=iteration_timeout)
-        reports.append(f"Iteration {run_number}\n{iteration_result}")
-        progress_entries.append(f"Iteration {run_number}\n{iteration_result}")
+        iteration_state.prompt = build_loop_iteration_prompt(user_prompt, run_state, iteration_state)
+        run_state.iterations.append(iteration_state)
+        write_loop_state(run_dir, run_state)
+        iteration_result = run_codex_prompt(iteration_state.prompt, timeout_seconds=iteration_timeout)
+        apply_iteration_result(iteration_state, iteration_result)
+        iteration_state.completed_at = time.strftime("%Y-%m-%d %H:%M:%S")
         write_loop_artifact(run_dir, f"iteration-{run_number:02d}-result.txt", iteration_result)
+        write_loop_state(run_dir, run_state)
         if progress_callback:
             progress_callback(summarize_iteration_for_discord(run_number, iteration_result))
         run_number += 1
@@ -406,24 +780,33 @@ def run_codex_loop(
         time.sleep(interval_seconds)
 
     final_snapshot = get_repo_snapshot(workdir)
+    run_state.status = "finalizing"
+    run_state.final_snapshot = final_snapshot
     write_loop_artifact(run_dir, "final-snapshot.txt", final_snapshot)
+    write_loop_state(run_dir, run_state)
     final_report = run_codex_prompt(
-        build_loop_final_prompt(user_prompt, final_snapshot, "\n\n".join(progress_entries)),
+        build_loop_final_prompt(user_prompt, final_snapshot, run_state.progress_journal()),
         timeout_seconds=FINAL_REPORT_TIMEOUT_SECONDS,
     )
     if not final_report or final_report.startswith("Codex timed out after"):
-        final_report = build_fallback_final_report(progress_entries, final_snapshot)
+        final_report = build_fallback_final_report(run_state.progress_entries(), final_snapshot)
+    run_state.final_report = final_report
+    run_state.status = "completed"
+    run_state.completed_at = time.strftime("%Y-%m-%d %H:%M:%S")
     write_loop_artifact(run_dir, "final-report.txt", final_report)
+    write_loop_state(run_dir, run_state)
+    return build_loop_summary(run_state, run_dir)
 
-    summary_lines = [
-        f"Codex loop finished after {run_number - 1} iteration(s) over {duration_minutes} minute(s).",
-        f"Interval: {interval_seconds} second(s).",
-        f"Run artifacts: {run_dir}",
-        "",
-    ]
-    summary_lines.extend(reports)
-    summary_lines.extend(["", "Final report", final_report])
-    return "\n".join(summary_lines)
+
+def run_workspace_cleanup() -> str:
+    workdir = get_codex_workdir() or Path.cwd()
+    cleanup_result = cleanup_workspace_artifacts(workdir)
+    return (
+        "Workspace cleanup completed.\n"
+        f"Removed test workspaces: {cleanup_result['removed_test_workspaces']}\n"
+        f"Failed test workspace removals: {cleanup_result['failed_test_workspaces']}\n"
+        f"Pruned old loop runs: {cleanup_result['pruned_loop_runs']}"
+    )
 
 
 def load_project_instructions() -> str:
@@ -504,6 +887,17 @@ def create_client() -> discord.Client:
             return
 
         if message.channel.name not in ALLOWED_CHANNELS:
+            return
+
+        if message.content.startswith("!cleanup"):
+            await message.channel.send("Cleaning workspace artifacts...")
+
+            try:
+                cleanup_output = await asyncio.to_thread(run_workspace_cleanup)
+                await send_text_response(message.channel, cleanup_output)
+            except Exception as e:
+                await message.channel.send(f"Cleanup error: `{e}`")
+
             return
 
         if message.content.startswith("!plan"):

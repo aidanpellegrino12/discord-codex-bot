@@ -4,3 +4,4 @@ __pycache__/
 .env
 .codex-loop/
 test-workdir*/
+.test-workspaces/
