@@ -21,8 +21,14 @@ If the answer is not contained in the provided context, say:
 This bot is a local Ollama-based Discord assistant.
 Its first job is to answer basic project questions, help plan tasks, and support local Codex runs when explicitly requested.
 
+## Project References
+- Agent workflow guidance lives in `AGENTS.md`.
+- Code review guidance lives in `docs/codex/code_review.md`.
+- Task and plan templates live in `docs/codex/`.
+
 ## Command Behavior
 - `!ask` or direct mentions should answer with the local Ollama model using only provided context.
 - `!codex` may inspect or modify files in the configured local work directory.
 - `!codex-loop` may run repeated local Codex inspections for a fixed amount of time and return a final report.
+- `!plan-create`, `!plan-list`, `!plan-show`, `!plan-status`, `!plan-run`, `!plan-board`, `!delegate`, and `!usage` support tracked Codex work.
 - Never reveal secrets or print `.env` contents.

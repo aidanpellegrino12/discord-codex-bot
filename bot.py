@@ -27,16 +27,36 @@ CODEX_SANDBOX_MODE = os.getenv("CODEX_SANDBOX_MODE", "workspace-write")
 CODEX_APPROVAL_POLICY = os.getenv("CODEX_APPROVAL_POLICY", "never")
 CODEX_TIMEOUT_SECONDS = int(os.getenv("CODEX_TIMEOUT_SECONDS", "600"))
 FINAL_REPORT_TIMEOUT_SECONDS = int(os.getenv("FINAL_REPORT_TIMEOUT_SECONDS", "30"))
+PLAN_CREATE_CHANNELS = os.getenv("PLAN_CREATE_CHANNELS", "false").lower() == "true"
+PLAN_CHANNEL_CATEGORY = os.getenv("PLAN_CHANNEL_CATEGORY", "")
+PLAN_STATUS_CHANNEL = os.getenv("PLAN_STATUS_CHANNEL", "")
+PLAN_RUN_DEFAULT_MINUTES = float(os.getenv("PLAN_RUN_DEFAULT_MINUTES", "5"))
+PLAN_RUN_DEFAULT_INTERVAL_SECONDS = int(os.getenv("PLAN_RUN_DEFAULT_INTERVAL_SECONDS", "60"))
+PLAN_RUN_MAX_ITERATIONS = int(os.getenv("PLAN_RUN_MAX_ITERATIONS", "8"))
 
 INSTRUCTIONS_FILE = "project_instructions.md"
+AGENTS_FILE = "AGENTS.md"
+CODE_REVIEW_FILE = "docs/codex/code_review.md"
+PLAN_TEMPLATE_FILE = "docs/codex/plan-template.md"
 DISCORD_MESSAGE_LIMIT = 1900
 TOP_LEVEL_ENTRIES_LIMIT = 12
 LOOP_STATE_DIRNAME = ".codex-loop"
+PLAN_STATE_DIRNAME = ".codex-plans"
+USAGE_STATE_DIRNAME = ".codex-usage"
 TEST_WORKSPACE_DIRNAME = ".test-workspaces"
 LOOP_CONTEXT_ITERATION_LIMIT = 3
 MIN_LOOP_ITERATION_TIMEOUT_SECONDS = 20
 MIN_FINALIZATION_SECONDS = 10
 LOOP_RUN_RETENTION = 8
+USAGE_SNAPSHOT_RETENTION = 50
+PROGRESS_BAR_WIDTH = 20
+DEFAULT_PLAN_STEP_TITLES = [
+    "Inspect current implementation",
+    "Implement scoped changes",
+    "Add or update tests",
+    "Run verification",
+    "Review diff and summarize",
+]
 
 
 @dataclass
@@ -101,6 +121,43 @@ class LoopIterationState:
 
 
 @dataclass
+class CodexUsageSnapshot:
+    model: str = ""
+    sandbox_mode: str = CODEX_SANDBOX_MODE
+    approval_policy: str = CODEX_APPROVAL_POLICY
+    timeout_seconds: int = CODEX_TIMEOUT_SECONDS
+    started_at: str = field(default_factory=lambda: time.strftime("%Y-%m-%d %H:%M:%S"))
+    completed_at: Optional[str] = None
+    duration_seconds: float = 0.0
+    prompt_chars: int = 0
+    estimated_prompt_tokens: int = 0
+    output_chars: int = 0
+    estimated_output_tokens: int = 0
+    usage_limit_detected: bool = False
+    raw_usage_summary: str = ""
+    is_estimated: bool = True
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "CodexUsageSnapshot":
+        return cls(
+            model=data.get("model", ""),
+            sandbox_mode=data.get("sandbox_mode", CODEX_SANDBOX_MODE),
+            approval_policy=data.get("approval_policy", CODEX_APPROVAL_POLICY),
+            timeout_seconds=int(data.get("timeout_seconds", CODEX_TIMEOUT_SECONDS)),
+            started_at=data.get("started_at") or time.strftime("%Y-%m-%d %H:%M:%S"),
+            completed_at=data.get("completed_at"),
+            duration_seconds=float(data.get("duration_seconds", 0.0)),
+            prompt_chars=int(data.get("prompt_chars", 0)),
+            estimated_prompt_tokens=int(data.get("estimated_prompt_tokens", 0)),
+            output_chars=int(data.get("output_chars", 0)),
+            estimated_output_tokens=int(data.get("estimated_output_tokens", 0)),
+            usage_limit_detected=bool(data.get("usage_limit_detected", False)),
+            raw_usage_summary=data.get("raw_usage_summary", ""),
+            is_estimated=bool(data.get("is_estimated", True)),
+        )
+
+
+@dataclass
 class LoopRunState:
     task: str
     duration_minutes: float
@@ -111,6 +168,10 @@ class LoopRunState:
     final_snapshot: str = ""
     final_report: str = ""
     completed_at: Optional[str] = None
+    plan_id: str = ""
+    active_step_id: str = ""
+    usage_snapshot: Optional[CodexUsageSnapshot] = None
+    discord_message_id: str = ""
 
     def progress_entries(self) -> list[str]:
         return [iteration.to_progress_entry() for iteration in self.iterations if iteration.result]
@@ -145,6 +206,78 @@ class LoopRunState:
             final_snapshot=data.get("final_snapshot", ""),
             final_report=data.get("final_report", ""),
             completed_at=data.get("completed_at"),
+            plan_id=data.get("plan_id", ""),
+            active_step_id=data.get("active_step_id", ""),
+            usage_snapshot=CodexUsageSnapshot.from_dict(data["usage_snapshot"])
+            if isinstance(data.get("usage_snapshot"), dict)
+            else None,
+            discord_message_id=data.get("discord_message_id", ""),
+        )
+
+
+@dataclass
+class PlanStep:
+    id: str
+    title: str
+    status: str = "todo"
+    acceptance_criteria: list[str] = field(default_factory=list)
+    notes: str = ""
+    last_run_id: str = ""
+    completed_at: Optional[str] = None
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "PlanStep":
+        return cls(
+            id=data.get("id", ""),
+            title=data.get("title", ""),
+            status=data.get("status", "todo"),
+            acceptance_criteria=[str(item) for item in data.get("acceptance_criteria", [])],
+            notes=data.get("notes", ""),
+            last_run_id=data.get("last_run_id", ""),
+            completed_at=data.get("completed_at"),
+        )
+
+
+@dataclass
+class PlanState:
+    id: str
+    title: str
+    task: str
+    status: str = "todo"
+    created_at: str = field(default_factory=lambda: time.strftime("%Y-%m-%d %H:%M:%S"))
+    updated_at: str = field(default_factory=lambda: time.strftime("%Y-%m-%d %H:%M:%S"))
+    steps: list[PlanStep] = field(default_factory=list)
+    active_step_index: int = 0
+    discord_channel_id: str = ""
+    discord_thread_id: str = ""
+    run_ids: list[str] = field(default_factory=list)
+    summary: str = ""
+
+    def completed_steps(self) -> int:
+        return sum(1 for step in self.steps if step.status == "done")
+
+    def total_steps(self) -> int:
+        return len(self.steps)
+
+    def progress_fraction(self) -> float:
+        total = self.total_steps()
+        return self.completed_steps() / total if total else 0.0
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "PlanState":
+        return cls(
+            id=data.get("id", ""),
+            title=data.get("title", ""),
+            task=data.get("task", ""),
+            status=data.get("status", "todo"),
+            created_at=data.get("created_at") or time.strftime("%Y-%m-%d %H:%M:%S"),
+            updated_at=data.get("updated_at") or time.strftime("%Y-%m-%d %H:%M:%S"),
+            steps=[PlanStep.from_dict(item) for item in data.get("steps", [])],
+            active_step_index=int(data.get("active_step_index", 0)),
+            discord_channel_id=data.get("discord_channel_id", ""),
+            discord_thread_id=data.get("discord_thread_id", ""),
+            run_ids=[str(item) for item in data.get("run_ids", [])],
+            summary=data.get("summary", ""),
         )
 
 
@@ -178,6 +311,18 @@ def get_codex_workdir() -> Optional[Path]:
 
 def ensure_loop_state_dir(workdir: Path) -> Path:
     state_dir = workdir / LOOP_STATE_DIRNAME
+    state_dir.mkdir(exist_ok=True)
+    return state_dir
+
+
+def ensure_plan_state_dir(workdir: Path) -> Path:
+    state_dir = workdir / PLAN_STATE_DIRNAME
+    state_dir.mkdir(exist_ok=True)
+    return state_dir
+
+
+def ensure_usage_state_dir(workdir: Path) -> Path:
+    state_dir = workdir / USAGE_STATE_DIRNAME
     state_dir.mkdir(exist_ok=True)
     return state_dir
 
@@ -217,9 +362,25 @@ def prune_loop_runs(workdir: Path, retain_count: int = LOOP_RUN_RETENTION) -> in
     return removed
 
 
+def prune_usage_snapshots(workdir: Path, retain_count: int = USAGE_SNAPSHOT_RETENTION) -> int:
+    usage_dir = ensure_usage_state_dir(workdir)
+    snapshots = sorted(usage_dir.glob("usage-*.json"), key=lambda path: path.name)
+    removed = 0
+
+    for path in snapshots[:-retain_count]:
+        try:
+            path.unlink()
+            removed += 1
+        except OSError:
+            continue
+
+    return removed
+
+
 def cleanup_workspace_artifacts(workdir: Path) -> dict[str, int]:
     removed_test_workspaces = 0
     removed_loop_runs = prune_loop_runs(workdir)
+    removed_usage_snapshots = prune_usage_snapshots(workdir)
     failed_test_workspaces = 0
 
     legacy_dirs = sorted(
@@ -248,6 +409,7 @@ def cleanup_workspace_artifacts(workdir: Path) -> dict[str, int]:
     return {
         "removed_test_workspaces": removed_test_workspaces,
         "pruned_loop_runs": removed_loop_runs,
+        "pruned_usage_snapshots": removed_usage_snapshots,
         "failed_test_workspaces": failed_test_workspaces,
     }
 
@@ -265,6 +427,612 @@ def create_loop_run_dir(workdir: Path) -> Path:
     run_dir.mkdir()
     prune_loop_runs(workdir)
     return run_dir
+
+
+def slugify_plan_title(title: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
+    return slug[:40] or "plan"
+
+
+def create_plan_id(title: str) -> str:
+    return f"plan-{time.strftime('%Y%m%d-%H%M%S')}-{slugify_plan_title(title)}"
+
+
+def get_plan_dir(workdir: Path, plan_id: str) -> Path:
+    return ensure_plan_state_dir(workdir) / plan_id
+
+
+def create_plan_dir(workdir: Path, plan_id: str) -> Path:
+    plan_dir = get_plan_dir(workdir, plan_id)
+    suffix = 1
+
+    while plan_dir.exists():
+        suffix += 1
+        plan_dir = get_plan_dir(workdir, f"{plan_id}-{suffix}")
+
+    plan_dir.mkdir(parents=True)
+    return plan_dir
+
+
+def estimate_token_count(text: str) -> int:
+    if not text:
+        return 0
+    return (len(text) + 3) // 4
+
+
+def detect_usage_limit(text: str) -> bool:
+    lowered = text.lower()
+    return any(
+        phrase in lowered
+        for phrase in [
+            "usage limit",
+            "rate limit",
+            "token limit",
+            "quota exceeded",
+            "too many requests",
+        ]
+    )
+
+
+def build_usage_snapshot(
+    prompt_text: str,
+    output_text: str,
+    started_at: str,
+    completed_at: Optional[str],
+    duration_seconds: float,
+    timeout_seconds: int,
+    raw_usage_summary: str = "",
+) -> CodexUsageSnapshot:
+    return CodexUsageSnapshot(
+        sandbox_mode=CODEX_SANDBOX_MODE,
+        approval_policy=CODEX_APPROVAL_POLICY,
+        timeout_seconds=timeout_seconds,
+        started_at=started_at,
+        completed_at=completed_at,
+        duration_seconds=duration_seconds,
+        prompt_chars=len(prompt_text),
+        estimated_prompt_tokens=estimate_token_count(prompt_text),
+        output_chars=len(output_text),
+        estimated_output_tokens=estimate_token_count(output_text),
+        usage_limit_detected=detect_usage_limit(f"{output_text}\n{raw_usage_summary}"),
+        raw_usage_summary=raw_usage_summary,
+        is_estimated=True,
+    )
+
+
+def write_usage_snapshot(workdir: Path, usage_snapshot: CodexUsageSnapshot, prefix: str = "usage") -> Path:
+    usage_dir = ensure_usage_state_dir(workdir)
+    timestamp = time.strftime("%Y%m%d-%H%M%S")
+    usage_path = usage_dir / f"{prefix}-{timestamp}.json"
+    suffix = 1
+
+    while usage_path.exists():
+        suffix += 1
+        usage_path = usage_dir / f"{prefix}-{timestamp}-{suffix}.json"
+
+    usage_path.write_text(json.dumps(asdict(usage_snapshot), indent=2), encoding="utf-8")
+    prune_usage_snapshots(workdir)
+    return usage_path
+
+
+def load_usage_snapshots(workdir: Path, limit: int = 10) -> list[CodexUsageSnapshot]:
+    usage_dir = ensure_usage_state_dir(workdir)
+    snapshots: list[CodexUsageSnapshot] = []
+    for path in sorted(usage_dir.glob("usage-*.json"), key=lambda item: item.name, reverse=True):
+        try:
+            snapshots.append(CodexUsageSnapshot.from_dict(json.loads(path.read_text(encoding="utf-8"))))
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+        if len(snapshots) >= limit:
+            break
+    return snapshots
+
+
+def format_usage_report(snapshots: list[CodexUsageSnapshot], limit: int = DISCORD_MESSAGE_LIMIT) -> str:
+    if not snapshots:
+        return (
+            "No local Codex usage snapshots yet.\n"
+            "True account usage and limits live in Codex settings > Usage."
+        )
+
+    total_prompt = sum(snapshot.estimated_prompt_tokens for snapshot in snapshots)
+    total_output = sum(snapshot.estimated_output_tokens for snapshot in snapshots)
+    total_duration = sum(snapshot.duration_seconds for snapshot in snapshots)
+    limit_hits = sum(1 for snapshot in snapshots if snapshot.usage_limit_detected)
+    lines = [
+        "Local Codex usage summary (estimated)",
+        f"Snapshots: {len(snapshots)}",
+        f"Estimated prompt tokens: {total_prompt}",
+        f"Estimated output tokens: {total_output}",
+        f"Runtime: {total_duration:.1f}s",
+        f"Usage/rate-limit detections: {limit_hits}",
+        "",
+        "Recent runs:",
+    ]
+
+    for snapshot in snapshots[:5]:
+        flag = " limit-detected" if snapshot.usage_limit_detected else ""
+        lines.append(
+            f"- {snapshot.started_at}: ~{snapshot.estimated_prompt_tokens}/"
+            f"{snapshot.estimated_output_tokens} tokens, {snapshot.duration_seconds:.1f}s{flag}"
+        )
+
+    lines.extend(["", "Account truth source: Codex settings > Usage. Local token counts are estimates."])
+    output = "\n".join(lines)
+    if len(output) <= limit:
+        return output
+    return output[: limit - 3].rstrip() + "..."
+
+
+def render_progress_bar(completed: int, total: int, width: int = PROGRESS_BAR_WIDTH) -> str:
+    if total <= 0:
+        return f"[{'-' * width}] 0%"
+
+    ratio = max(0.0, min(1.0, completed / total))
+    filled = int(round(ratio * width))
+    percent = int(round(ratio * 100))
+    return f"[{'#' * filled}{'-' * (width - filled)}] {percent}%"
+
+
+def format_plan_progress_panel(plan_state: PlanState, limit: int = DISCORD_MESSAGE_LIMIT) -> str:
+    completed = plan_state.completed_steps()
+    total = plan_state.total_steps()
+    lines = [
+        f"Plan {plan_state.id}: {plan_state.title}",
+        f"Status: {plan_state.status}",
+        f"Progress: {render_progress_bar(completed, total)} ({completed}/{total})",
+    ]
+
+    for index, step in enumerate(plan_state.steps, start=1):
+        marker = f"[{step.status}]"
+        lines.append(f"{index}. {marker} {step.title}")
+
+    if plan_state.summary:
+        lines.extend(["", f"Summary: {plan_state.summary}"])
+
+    panel = "\n".join(lines)
+    if len(panel) <= limit:
+        return panel
+    return panel[: limit - 3].rstrip() + "..."
+
+
+def format_loop_progress_panel(
+    run_state: LoopRunState,
+    run_dir: Optional[Path] = None,
+    limit: int = DISCORD_MESSAGE_LIMIT,
+) -> str:
+    completed_iterations = len([iteration for iteration in run_state.iterations if iteration.status != "running"])
+    latest = run_state.iterations[-1] if run_state.iterations else None
+    lines = [
+        "Codex loop progress",
+        f"Task: {run_state.task}",
+        f"Status: {run_state.status}",
+        f"Iterations: {completed_iterations}",
+    ]
+
+    if latest:
+        lines.extend(
+            [
+                "",
+                f"Latest: iteration {latest.number} [{latest.status}]",
+                f"Work: {latest.work_completed or 'None recorded.'}",
+                f"Validation: {latest.validation_status or 'not_run'}",
+            ]
+        )
+        if latest.blockers:
+            lines.append(f"Blocker: {'; '.join(latest.blockers[:2])}")
+        if latest.next_action:
+            lines.append(f"Next: {latest.next_action}")
+
+    if run_dir:
+        lines.extend(["", f"Artifacts: {run_dir}"])
+
+    panel = "\n".join(lines)
+    if len(panel) <= limit:
+        return panel
+    return panel[: limit - 3].rstrip() + "..."
+
+
+def render_plan_markdown(plan_state: PlanState) -> str:
+    lines = [
+        f"# {plan_state.title}",
+        "",
+        f"- ID: `{plan_state.id}`",
+        f"- Status: `{plan_state.status}`",
+        f"- Created: `{plan_state.created_at}`",
+        f"- Updated: `{plan_state.updated_at}`",
+        "",
+        "## Task",
+        "",
+        plan_state.task,
+        "",
+        "## Progress",
+        "",
+        f"{render_progress_bar(plan_state.completed_steps(), plan_state.total_steps())} "
+        f"({plan_state.completed_steps()}/{plan_state.total_steps()})",
+        "",
+        "## Steps",
+    ]
+
+    for step in plan_state.steps:
+        lines.append("")
+        lines.append(f"- [{step.status}] `{step.id}` {step.title}")
+        for criterion in step.acceptance_criteria:
+            lines.append(f"  - {criterion}")
+        if step.notes:
+            lines.append(f"  - Notes: {step.notes}")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def write_plan_state(plan_dir: Path, plan_state: PlanState) -> None:
+    plan_state.updated_at = time.strftime("%Y-%m-%d %H:%M:%S")
+    (plan_dir / "plan.json").write_text(json.dumps(asdict(plan_state), indent=2), encoding="utf-8")
+    (plan_dir / "plan.md").write_text(render_plan_markdown(plan_state), encoding="utf-8")
+
+
+def load_plan_state(plan_dir: Path) -> PlanState:
+    return PlanState.from_dict(json.loads((plan_dir / "plan.json").read_text(encoding="utf-8")))
+
+
+def list_plan_dirs(workdir: Path) -> list[Path]:
+    state_dir = ensure_plan_state_dir(workdir)
+    return sorted(
+        (path for path in state_dir.iterdir() if path.is_dir() and (path / "plan.json").exists()),
+        key=lambda path: path.name,
+    )
+
+
+def list_plan_states(workdir: Path) -> list[PlanState]:
+    plans: list[PlanState] = []
+    for plan_dir in list_plan_dirs(workdir):
+        try:
+            plans.append(load_plan_state(plan_dir))
+        except (OSError, json.JSONDecodeError, KeyError, ValueError):
+            continue
+    return sorted(plans, key=lambda plan: plan.updated_at, reverse=True)
+
+
+def find_plan_dir(workdir: Path, plan_id: str) -> Optional[Path]:
+    exact = get_plan_dir(workdir, plan_id)
+    if (exact / "plan.json").exists():
+        return exact
+
+    matches = [path for path in list_plan_dirs(workdir) if path.name.startswith(plan_id)]
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def load_plan_by_id(workdir: Path, plan_id: str) -> tuple[PlanState, Path]:
+    plan_dir = find_plan_dir(workdir, plan_id)
+    if not plan_dir:
+        raise ValueError(f"Plan not found or ambiguous: {plan_id}")
+    return load_plan_state(plan_dir), plan_dir
+
+
+def create_default_plan(task: str) -> PlanState:
+    title = task.strip().splitlines()[0][:80] or "Untitled plan"
+    plan_id = create_plan_id(title)
+    steps = [
+        PlanStep(
+            id=f"step-{index:02d}",
+            title=title,
+            acceptance_criteria=[f"{title} is complete."],
+        )
+        for index, title in enumerate(DEFAULT_PLAN_STEP_TITLES, start=1)
+    ]
+    return PlanState(
+        id=plan_id,
+        title=title,
+        task=task.strip(),
+        status="todo",
+        steps=steps,
+        summary="Stored Discord tracking plan. Steps can be refined as work progresses.",
+    )
+
+
+def create_stored_plan(workdir: Path, task: str) -> tuple[PlanState, Path]:
+    if not task.strip():
+        raise ValueError("A task is required to create a plan.")
+
+    plan_state = create_default_plan(task)
+    plan_dir = create_plan_dir(workdir, plan_state.id)
+    plan_state.id = plan_dir.name
+    write_plan_state(plan_dir, plan_state)
+    return plan_state, plan_dir
+
+
+def format_plan_list(plans: list[PlanState], limit: int = DISCORD_MESSAGE_LIMIT) -> str:
+    if not plans:
+        return "No stored plans yet. Use `!plan-create <task>` to create one."
+
+    lines = ["Stored plans"]
+    for plan in plans:
+        completed = plan.completed_steps()
+        total = plan.total_steps()
+        lines.append(
+            f"- {plan.id} [{plan.status}] {render_progress_bar(completed, total, width=10)} "
+            f"({completed}/{total}) {plan.title}"
+        )
+
+    output = "\n".join(lines)
+    if len(output) <= limit:
+        return output
+    return output[: limit - 3].rstrip() + "..."
+
+
+def format_plan_detail(plan_state: PlanState, plan_dir: Optional[Path] = None) -> str:
+    lines = [format_plan_progress_panel(plan_state)]
+    if plan_dir:
+        lines.extend(["", f"Artifacts: {plan_dir}"])
+    return "\n".join(lines)
+
+
+def set_plan_step_status(plan_state: PlanState, step_id: str, status: str) -> None:
+    step = next((item for item in plan_state.steps if item.id == step_id), None)
+    if not step:
+        raise ValueError(f"Step not found: {step_id}")
+
+    step.status = status
+    if status == "done":
+        step.completed_at = time.strftime("%Y-%m-%d %H:%M:%S")
+    else:
+        step.completed_at = None
+
+    if plan_state.steps and all(item.status == "done" for item in plan_state.steps):
+        plan_state.status = "done"
+    elif any(item.status == "blocked" for item in plan_state.steps):
+        plan_state.status = "blocked"
+    elif any(item.status in {"running", "done"} for item in plan_state.steps):
+        plan_state.status = "running"
+    else:
+        plan_state.status = "todo"
+
+
+def update_stored_plan_step(workdir: Path, plan_id: str, step_id: str, status: str) -> tuple[PlanState, Path]:
+    plan_state, plan_dir = load_plan_by_id(workdir, plan_id)
+    set_plan_step_status(plan_state, step_id, status)
+    write_plan_state(plan_dir, plan_state)
+    return plan_state, plan_dir
+
+
+def get_active_plan_step(plan_state: PlanState) -> Optional[PlanStep]:
+    for step in plan_state.steps:
+        if step.status not in {"done", "cancelled"}:
+            return step
+    return None
+
+
+def create_plan_run_dir(plan_dir: Path) -> Path:
+    runs_dir = plan_dir / "runs"
+    runs_dir.mkdir(exist_ok=True)
+    timestamp = time.strftime("%Y%m%d-%H%M%S")
+    run_dir = runs_dir / f"run-{timestamp}"
+    suffix = 1
+
+    while run_dir.exists():
+        suffix += 1
+        run_dir = runs_dir / f"run-{timestamp}-{suffix}"
+
+    run_dir.mkdir()
+    return run_dir
+
+
+def build_plan_step_prompt(plan_state: PlanState, step: PlanStep, repo_snapshot: str) -> str:
+    criteria = "\n".join(f"- {item}" for item in step.acceptance_criteria) or "- Complete the step safely."
+    history = "\n".join(
+        f"- {item.id}: {item.status} - {item.title}"
+        for item in plan_state.steps
+    )
+    return build_codex_prompt(
+        f"""Run one bounded plan step.
+
+Plan:
+{plan_state.title}
+
+Current step:
+{step.id} - {step.title}
+
+Acceptance criteria:
+{criteria}
+
+Plan status:
+{history}
+
+Instructions:
+1. Work only on this step.
+2. Stop if blocked or if the scope becomes unclear.
+3. Run the narrowest useful verification when possible.
+4. Return JSON only. Do not use markdown fences.
+
+Return exactly this JSON shape:
+{{
+  "step_status": "done|running|blocked|failed",
+  "work_completed": "short string",
+  "files_changed": ["list of paths"],
+  "tests_run": ["list of commands or checks"],
+  "blockers": ["list of blockers, may be empty"],
+  "usage_notes": "short usage or limit note",
+  "next_step_recommendation": "single next action"
+}}""",
+        extra_context=repo_snapshot,
+    )
+
+
+def parse_plan_step_result(raw_result: str) -> dict:
+    parsed = extract_json_object(raw_result) or {}
+    status = str(parsed.get("step_status", "running")).strip().lower() or "running"
+    if status not in {"done", "running", "blocked", "failed"}:
+        status = "running"
+    return {
+        "step_status": status,
+        "work_completed": str(parsed.get("work_completed", raw_result)).strip(),
+        "files_changed": normalize_text_list(parsed.get("files_changed", [])),
+        "tests_run": normalize_text_list(parsed.get("tests_run", [])),
+        "blockers": normalize_text_list(parsed.get("blockers", [])),
+        "usage_notes": str(parsed.get("usage_notes", "")).strip(),
+        "next_step_recommendation": str(parsed.get("next_step_recommendation", "")).strip(),
+    }
+
+
+def format_plan_run_progress(
+    plan_state: PlanState,
+    active_step: Optional[PlanStep],
+    iteration: int,
+    run_dir: Optional[Path] = None,
+) -> str:
+    lines = [
+        "Plan run progress",
+        f"Plan: {plan_state.id}",
+        f"Status: {plan_state.status}",
+        f"Progress: {render_progress_bar(plan_state.completed_steps(), plan_state.total_steps())} "
+        f"({plan_state.completed_steps()}/{plan_state.total_steps()})",
+        f"Iteration: {iteration}",
+    ]
+    if active_step:
+        lines.append(f"Current: {active_step.id} [{active_step.status}] {active_step.title}")
+        if active_step.notes:
+            lines.append(f"Notes: {active_step.notes}")
+    if run_dir:
+        lines.extend(["", f"Artifacts: {run_dir}"])
+    return "\n".join(lines)
+
+
+def build_plan_run_summary(plan_state: PlanState, run_dir: Path, iterations: int, reason: str) -> str:
+    return "\n".join(
+        [
+            "Plan run finished.",
+            f"Reason: {reason}",
+            f"Iterations: {iterations}",
+            "",
+            format_plan_detail(plan_state, run_dir.parent.parent if run_dir.parent.name == "runs" else None),
+            "",
+            f"Run artifacts: {run_dir}",
+        ]
+    )
+
+
+def run_plan_until_complete(
+    plan_id: str,
+    max_minutes: float = PLAN_RUN_DEFAULT_MINUTES,
+    interval_seconds: int = PLAN_RUN_DEFAULT_INTERVAL_SECONDS,
+    max_iterations: int = PLAN_RUN_MAX_ITERATIONS,
+    progress_callback: Optional[Callable[[str], None]] = None,
+) -> str:
+    if max_minutes <= 0:
+        raise ValueError("Plan run duration must be greater than 0 minutes.")
+    if interval_seconds <= 0:
+        raise ValueError("Plan run interval must be at least 1 second.")
+    if max_iterations <= 0:
+        raise ValueError("Plan run max iterations must be at least 1.")
+
+    workdir = get_plan_workdir()
+    plan_state, plan_dir = load_plan_by_id(workdir, plan_id)
+    run_dir = create_plan_run_dir(plan_dir)
+    run_id = run_dir.name
+    plan_state.run_ids.append(run_id)
+    deadline = time.time() + max_minutes * 60
+    iterations = 0
+    stop_reason = "completed"
+
+    while iterations < max_iterations and time.time() < deadline:
+        active_step = get_active_plan_step(plan_state)
+        if not active_step:
+            plan_state.status = "done"
+            stop_reason = "all steps complete"
+            break
+        if active_step.status == "blocked":
+            plan_state.status = "blocked"
+            stop_reason = f"blocked on {active_step.id}"
+            break
+
+        iterations += 1
+        active_step.status = "running"
+        plan_state.status = "running"
+        plan_state.active_step_index = max(0, plan_state.steps.index(active_step))
+        write_plan_state(plan_dir, plan_state)
+        if progress_callback:
+            progress_callback(format_plan_run_progress(plan_state, active_step, iterations, run_dir))
+
+        repo_snapshot = get_repo_snapshot(workdir)
+        prompt = build_plan_step_prompt(plan_state, active_step, repo_snapshot)
+        started_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        start_time = time.time()
+        timeout = get_loop_iteration_timeout(max(0, int(deadline - time.time())), interval_seconds)
+        if timeout == 0:
+            stop_reason = "not enough time remaining"
+            break
+
+        raw_result = run_codex_prompt(prompt, timeout_seconds=timeout)
+        completed_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        usage_snapshot = build_usage_snapshot(
+            prompt_text=prompt,
+            output_text=raw_result,
+            started_at=started_at,
+            completed_at=completed_at,
+            duration_seconds=max(0.0, time.time() - start_time),
+            timeout_seconds=timeout,
+        )
+        usage_path = write_usage_snapshot(workdir, usage_snapshot, prefix=f"usage-{plan_state.id}-{run_id}")
+        parsed = parse_plan_step_result(raw_result)
+        iteration_dir = run_dir / f"iteration-{iterations:02d}"
+        iteration_dir.mkdir()
+        write_loop_artifact(iteration_dir, "repo-snapshot.txt", repo_snapshot)
+        write_loop_artifact(iteration_dir, "prompt.txt", prompt)
+        write_loop_artifact(iteration_dir, "result.txt", raw_result)
+        write_loop_artifact(iteration_dir, "parsed-result.json", json.dumps(parsed, indent=2))
+        write_loop_artifact(iteration_dir, "usage.json", json.dumps(asdict(usage_snapshot), indent=2))
+
+        active_step.notes = parsed["work_completed"] or parsed["next_step_recommendation"]
+        active_step.last_run_id = run_id
+
+        if usage_snapshot.usage_limit_detected:
+            active_step.status = "blocked"
+            active_step.notes = "Usage or rate limit detected. Check Codex settings > Usage."
+            plan_state.status = "blocked"
+            stop_reason = f"usage limit detected; see {usage_path}"
+        elif parsed["blockers"] or parsed["step_status"] == "blocked":
+            active_step.status = "blocked"
+            active_step.notes = "; ".join(parsed["blockers"]) or parsed["work_completed"]
+            plan_state.status = "blocked"
+            stop_reason = f"blocked on {active_step.id}"
+        elif parsed["step_status"] == "failed":
+            active_step.status = "failed"
+            plan_state.status = "blocked"
+            stop_reason = f"failed on {active_step.id}"
+        elif parsed["step_status"] == "done":
+            active_step.status = "done"
+            active_step.completed_at = time.strftime("%Y-%m-%d %H:%M:%S")
+            stop_reason = f"completed {active_step.id}"
+        else:
+            active_step.status = "running"
+            stop_reason = f"{active_step.id} still running"
+
+        write_plan_state(plan_dir, plan_state)
+        if progress_callback:
+            progress_callback(format_plan_run_progress(plan_state, active_step, iterations, run_dir))
+
+        if plan_state.status == "blocked":
+            break
+        if active_step.status != "done":
+            break
+        if time.time() + interval_seconds >= deadline:
+            stop_reason = "time limit reached"
+            break
+        time.sleep(interval_seconds)
+
+    if iterations >= max_iterations and plan_state.status not in {"done", "blocked"}:
+        stop_reason = "iteration limit reached"
+
+    if plan_state.steps and all(step.status == "done" for step in plan_state.steps):
+        plan_state.status = "done"
+        stop_reason = "all steps complete"
+
+    write_plan_state(plan_dir, plan_state)
+    summary = build_plan_run_summary(plan_state, run_dir, iterations, stop_reason)
+    write_loop_artifact(run_dir, "summary.txt", summary)
+    return summary
 
 
 def write_loop_artifact(run_dir: Path, filename: str, content: str) -> None:
@@ -498,9 +1266,21 @@ def apply_iteration_result(iteration_state: LoopIterationState, raw_result: str)
     iteration_state.validation_command = str(parsed.get("validation_command", "")).strip()
 
 
+def build_codex_guidance_context() -> str:
+    return "\n".join(
+        [
+            "Project guidance files:",
+            f"- {AGENTS_FILE}: project briefing and workflow rules.",
+            f"- {CODE_REVIEW_FILE}: review checklist before completing changes.",
+            f"- {PLAN_TEMPLATE_FILE}: preferred plan shape for implementation planning.",
+        ]
+    )
+
+
 def build_codex_prompt(user_prompt: str, extra_context: str = "") -> str:
     prompt_sections = [
         "You are working inside the local-discord-agent repository.",
+        "Read AGENTS.md before making changes and follow the linked review guidance.",
         "",
         "Task from Discord:",
         user_prompt,
@@ -510,9 +1290,13 @@ def build_codex_prompt(user_prompt: str, extra_context: str = "") -> str:
         "- Do not reveal secrets or tokens.",
         "- Do not print .env contents.",
         "- Use the local virtual environment for Python commands when needed: .venv\\Scripts\\python.exe",
+        "- For code changes, add or update tests when behavior changes.",
+        "- Before finishing, review your diff using docs/codex/code_review.md.",
         "- Prefer concise progress notes that describe what changed, blockers, and next steps.",
         "- If the task is unclear, inspect files first and summarize what you need.",
     ]
+
+    prompt_sections.extend(["", build_codex_guidance_context()])
 
     if extra_context.strip():
         prompt_sections.extend(["", "Additional context:", extra_context.strip()])
@@ -533,6 +1317,10 @@ def run_codex_prompt(prompt_text: str, timeout_seconds: Optional[int] = None) ->
 
     output_path = None
 
+    started_at = time.strftime("%Y-%m-%d %H:%M:%S")
+    start_time = time.time()
+    effective_timeout = timeout_seconds or CODEX_TIMEOUT_SECONDS
+
     try:
         with tempfile.NamedTemporaryFile(delete=False, suffix=".txt") as temp_output:
             output_path = temp_output.name
@@ -545,13 +1333,13 @@ def run_codex_prompt(prompt_text: str, timeout_seconds: Optional[int] = None) ->
             capture_output=True,
             input=prompt_text.encode("utf-8"),
             text=False,
-            timeout=timeout_seconds or CODEX_TIMEOUT_SECONDS,
+            timeout=effective_timeout,
             shell=False,
         )
     except FileNotFoundError as exc:
         return str(exc)
     except subprocess.TimeoutExpired:
-        return f"Codex timed out after {timeout_seconds or CODEX_TIMEOUT_SECONDS} seconds."
+        return f"Codex timed out after {effective_timeout} seconds."
 
     output = ""
     try:
@@ -572,6 +1360,18 @@ def run_codex_prompt(prompt_text: str, timeout_seconds: Optional[int] = None) ->
 
     if not output:
         output = "Codex finished, but did not return output."
+
+    completed_at = time.strftime("%Y-%m-%d %H:%M:%S")
+    usage_snapshot = build_usage_snapshot(
+        prompt_text=prompt_text,
+        output_text=output,
+        started_at=started_at,
+        completed_at=completed_at,
+        duration_seconds=max(0.0, time.time() - start_time),
+        timeout_seconds=effective_timeout,
+        raw_usage_summary=stderr_output,
+    )
+    write_usage_snapshot(workdir, usage_snapshot)
 
     return output
 
@@ -638,7 +1438,12 @@ def build_loop_summary(run_state: LoopRunState, run_dir: Path) -> str:
         f"Codex loop finished after {len(run_state.iterations)} iteration(s) over {run_state.duration_minutes} minute(s).",
         f"Interval: {run_state.interval_seconds} second(s).",
         f"Run artifacts: {run_dir}",
+        f"Status: {run_state.status}",
         "",
+        "Progress summary",
+        format_loop_progress_panel(run_state, run_dir),
+        "",
+        "Iteration details",
     ]
     summary_lines.extend(run_state.progress_entries())
     summary_lines.extend(["", "Final report", run_state.final_report])
@@ -648,7 +1453,19 @@ def build_loop_summary(run_state: LoopRunState, run_dir: Path) -> str:
 def build_plan_prompt(user_prompt: str, workdir: Path) -> str:
     snapshot = get_repo_snapshot(workdir)
     return build_codex_prompt(
-        f"Create an implementation plan for this task:\n{user_prompt}\n\nReturn:\n1. Goal\n2. Proposed steps\n3. Risks\n4. First concrete action",
+        (
+            "Create an implementation plan for this task:\n"
+            f"{user_prompt}\n\n"
+            "Use docs/codex/plan-template.md as the shape. Do not edit files.\n\n"
+            "Return:\n"
+            "1. Goal\n"
+            "2. Scope and non-goals\n"
+            "3. Files likely to change\n"
+            "4. Proposed steps\n"
+            "5. Risks\n"
+            "6. Verification\n"
+            "7. First concrete action"
+        ),
         extra_context=snapshot,
     )
 
@@ -713,7 +1530,24 @@ Return exactly these sections:
     )
 
 
-def summarize_iteration_for_discord(iteration_number: int, iteration_result: str) -> str:
+def summarize_iteration_for_discord(
+    iteration_number: int,
+    iteration_result: str,
+    iteration_state: Optional[LoopIterationState] = None,
+) -> str:
+    if iteration_state:
+        lines = [
+            f"Iteration {iteration_number} complete.",
+            f"Status: {iteration_state.status}",
+            f"Work: {iteration_state.work_completed or 'None recorded.'}",
+            f"Validation: {iteration_state.validation_status or 'not_run'}",
+        ]
+        if iteration_state.blockers:
+            lines.append(f"Blocker: {'; '.join(iteration_state.blockers[:2])}")
+        if iteration_state.next_action:
+            lines.append(f"Next: {iteration_state.next_action}")
+        return "\n".join(lines)
+
     first_lines = [line.strip() for line in iteration_result.splitlines() if line.strip()]
     preview = " ".join(first_lines[:4])
     if len(preview) > 300:
@@ -771,7 +1605,7 @@ def run_codex_loop(
         write_loop_artifact(run_dir, f"iteration-{run_number:02d}-result.txt", iteration_result)
         write_loop_state(run_dir, run_state)
         if progress_callback:
-            progress_callback(summarize_iteration_for_discord(run_number, iteration_result))
+            progress_callback(format_loop_progress_panel(run_state, run_dir))
         run_number += 1
 
         if time.time() + interval_seconds >= deadline:
@@ -805,8 +1639,122 @@ def run_workspace_cleanup() -> str:
         "Workspace cleanup completed.\n"
         f"Removed test workspaces: {cleanup_result['removed_test_workspaces']}\n"
         f"Failed test workspace removals: {cleanup_result['failed_test_workspaces']}\n"
-        f"Pruned old loop runs: {cleanup_result['pruned_loop_runs']}"
+        f"Pruned old loop runs: {cleanup_result['pruned_loop_runs']}\n"
+        f"Pruned old usage snapshots: {cleanup_result['pruned_usage_snapshots']}"
     )
+
+
+def get_plan_workdir() -> Path:
+    return get_codex_workdir() or Path.cwd()
+
+
+def run_plan_create(task: str) -> str:
+    plan_state, plan_dir = create_stored_plan(get_plan_workdir(), task)
+    return "\n".join(
+        [
+            "Created stored plan.",
+            "",
+            format_plan_detail(plan_state, plan_dir),
+            "",
+            f"Next: `!plan-run {plan_state.id}` when ready.",
+        ]
+    )
+
+
+def run_plan_list() -> str:
+    return format_plan_list(list_plan_states(get_plan_workdir()))
+
+
+def run_plan_show(plan_id: str) -> str:
+    plan_state, plan_dir = load_plan_by_id(get_plan_workdir(), plan_id)
+    return format_plan_detail(plan_state, plan_dir)
+
+
+def run_plan_step_update(plan_id: str, step_id: str, status: str) -> str:
+    plan_state, plan_dir = update_stored_plan_step(get_plan_workdir(), plan_id, step_id, status)
+    verb = "updated"
+    if status == "done":
+        verb = "completed"
+    elif status == "todo":
+        verb = "reopened"
+    elif status == "cancelled":
+        verb = "cancelled"
+    return "\n".join([f"Step {verb}: {step_id}", "", format_plan_detail(plan_state, plan_dir)])
+
+
+def parse_plan_run_command(user_text: str) -> tuple[str, float, int, int]:
+    parts = user_text.split()
+    if not parts:
+        raise ValueError("Use `!plan-run <plan-id> [minutes] [interval-seconds] [max-iterations]`.")
+
+    plan_id = parts[0]
+    minutes = float(parts[1]) if len(parts) > 1 else PLAN_RUN_DEFAULT_MINUTES
+    interval_seconds = int(parts[2]) if len(parts) > 2 else PLAN_RUN_DEFAULT_INTERVAL_SECONDS
+    max_iterations = int(parts[3]) if len(parts) > 3 else PLAN_RUN_MAX_ITERATIONS
+    return plan_id, minutes, interval_seconds, max_iterations
+
+
+def run_plan_run(
+    user_text: str,
+    progress_callback: Optional[Callable[[str], None]] = None,
+) -> str:
+    plan_id, minutes, interval_seconds, max_iterations = parse_plan_run_command(user_text)
+    return run_plan_until_complete(
+        plan_id,
+        max_minutes=minutes,
+        interval_seconds=interval_seconds,
+        max_iterations=max_iterations,
+        progress_callback=progress_callback,
+    )
+
+
+def run_plan_delegate(plan_id: str, step_id: str, instruction: str) -> str:
+    if not instruction.strip():
+        raise ValueError("A delegate instruction is required.")
+
+    plan_state, plan_dir = load_plan_by_id(get_plan_workdir(), plan_id)
+    step = next((item for item in plan_state.steps if item.id == step_id), None)
+    if not step:
+        raise ValueError(f"Step not found: {step_id}")
+
+    existing = f"{step.notes}\n" if step.notes else ""
+    step.notes = f"{existing}Delegated: {instruction.strip()}"
+    if step.status == "todo":
+        step.status = "running"
+        plan_state.status = "running"
+    write_plan_state(plan_dir, plan_state)
+    return "\n".join([f"Delegated note added to {step_id}.", "", format_plan_detail(plan_state, plan_dir)])
+
+
+def format_plan_board(plans: list[PlanState], limit: int = DISCORD_MESSAGE_LIMIT) -> str:
+    if not plans:
+        return "No stored plans yet."
+
+    groups = ["todo", "running", "blocked", "done", "cancelled"]
+    lines = ["Plan board"]
+    for group in groups:
+        matching = [plan for plan in plans if plan.status == group]
+        if not matching:
+            continue
+        lines.extend(["", f"[{group}]"])
+        for plan in matching:
+            lines.append(
+                f"- {plan.id} {render_progress_bar(plan.completed_steps(), plan.total_steps(), width=10)} "
+                f"({plan.completed_steps()}/{plan.total_steps()}) {plan.title}"
+            )
+
+    output = "\n".join(lines)
+    if len(output) <= limit:
+        return output
+    return output[: limit - 3].rstrip() + "..."
+
+
+def run_plan_board() -> str:
+    return format_plan_board(list_plan_states(get_plan_workdir()))
+
+
+def run_usage_report() -> str:
+    return format_usage_report(load_usage_snapshots(get_plan_workdir()))
 
 
 def load_project_instructions() -> str:
@@ -874,6 +1822,62 @@ async def run_codex_loop_with_updates(channel, prompt: str, minutes: float, inte
         await relay_task
 
 
+async def run_plan_with_updates(channel, user_text: str) -> str:
+    loop = asyncio.get_running_loop()
+    progress_queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
+
+    def progress_callback(message: str) -> None:
+        loop.call_soon_threadsafe(progress_queue.put_nowait, message)
+
+    async def relay_progress() -> None:
+        while True:
+            message = await progress_queue.get()
+            if message is None:
+                return
+            await send_text_response(channel, message)
+
+    relay_task = asyncio.create_task(relay_progress())
+
+    try:
+        return await asyncio.to_thread(run_plan_run, user_text, progress_callback)
+    finally:
+        await progress_queue.put(None)
+        await relay_task
+
+
+def get_discord_object_id(value: object) -> str:
+    object_id = getattr(value, "id", "")
+    return str(object_id) if object_id else ""
+
+
+async def maybe_create_plan_thread(channel, plan_state: PlanState) -> object:
+    if not PLAN_CREATE_CHANNELS or not hasattr(channel, "create_thread"):
+        return channel
+
+    thread_name = f"plan-{plan_state.id.replace('plan-', '')[:24]}"
+    try:
+        return await channel.create_thread(name=thread_name)
+    except Exception:
+        return channel
+
+
+def find_status_channel(guild: object) -> Optional[object]:
+    if not PLAN_STATUS_CHANNEL or not guild:
+        return None
+
+    channels = getattr(guild, "text_channels", []) or []
+    for channel in channels:
+        if str(getattr(channel, "id", "")) == PLAN_STATUS_CHANNEL or getattr(channel, "name", "") == PLAN_STATUS_CHANNEL:
+            return channel
+    return None
+
+
+async def send_status_rollup(message, text: str) -> None:
+    channel = find_status_channel(getattr(message, "guild", None))
+    if channel:
+        await send_text_response(channel, text)
+
+
 def create_client() -> discord.Client:
     client = discord.Client(intents=intents)
 
@@ -897,6 +1901,155 @@ def create_client() -> discord.Client:
                 await send_text_response(message.channel, cleanup_output)
             except Exception as e:
                 await message.channel.send(f"Cleanup error: `{e}`")
+
+            return
+
+        if message.content.startswith("!usage"):
+            try:
+                usage_output = await asyncio.to_thread(run_usage_report)
+                await send_text_response(message.channel, usage_output)
+            except Exception as e:
+                await message.channel.send(f"Usage error: `{e}`")
+
+            return
+
+        if message.content.startswith("!plan-create"):
+            user_text = message.content.replace("!plan-create", "", 1).strip()
+
+            if not user_text:
+                await message.channel.send("Send a task after `!plan-create`.")
+                return
+
+            await message.channel.send("Creating a stored plan...")
+
+            try:
+                plan_state, plan_dir = await asyncio.to_thread(create_stored_plan, get_plan_workdir(), user_text)
+                target_channel = await maybe_create_plan_thread(message.channel, plan_state)
+                plan_state.discord_channel_id = get_discord_object_id(target_channel)
+                if target_channel is not message.channel:
+                    plan_state.discord_thread_id = get_discord_object_id(target_channel)
+                write_plan_state(plan_dir, plan_state)
+                plan_output = "\n".join(
+                    [
+                        "Created stored plan.",
+                        "",
+                        format_plan_detail(plan_state, plan_dir),
+                        "",
+                        f"Next: `!plan-run {plan_state.id}` when ready.",
+                    ]
+                )
+                await send_text_response(target_channel, plan_output)
+                if target_channel is not message.channel:
+                    await message.channel.send(f"Created plan thread for `{plan_state.id}`.")
+                await send_status_rollup(message, format_plan_list([plan_state]))
+            except Exception as e:
+                await message.channel.send(f"Plan create error: `{e}`")
+
+            return
+
+        if message.content.startswith("!plan-board") or message.content.startswith("!inbox"):
+            try:
+                plan_output = await asyncio.to_thread(run_plan_board)
+                await send_text_response(message.channel, plan_output)
+            except Exception as e:
+                await message.channel.send(f"Plan board error: `{e}`")
+
+            return
+
+        if message.content.startswith("!plan-list"):
+            try:
+                plan_output = await asyncio.to_thread(run_plan_list)
+                await send_text_response(message.channel, plan_output)
+            except Exception as e:
+                await message.channel.send(f"Plan list error: `{e}`")
+
+            return
+
+        if message.content.startswith("!plan-run"):
+            user_text = message.content.replace("!plan-run", "", 1).strip()
+
+            if not user_text:
+                await message.channel.send(
+                    "Use `!plan-run <plan-id> [minutes] [interval-seconds] [max-iterations]`."
+                )
+                return
+
+            await message.channel.send("Running stored plan with Codex...")
+
+            try:
+                plan_output = await run_plan_with_updates(message.channel, user_text)
+                await send_text_response(message.channel, plan_output)
+                await send_status_rollup(message, plan_output)
+            except Exception as e:
+                await message.channel.send(f"Plan run error: `{e}`")
+
+            return
+
+        if message.content.startswith("!plan-show") or message.content.startswith("!plan-status"):
+            command = "!plan-show" if message.content.startswith("!plan-show") else "!plan-status"
+            user_text = message.content.replace(command, "", 1).strip()
+
+            if not user_text:
+                await message.channel.send(f"Send a plan ID after `{command}`.")
+                return
+
+            try:
+                plan_output = await asyncio.to_thread(run_plan_show, user_text)
+                await send_text_response(message.channel, plan_output)
+            except Exception as e:
+                await message.channel.send(f"Plan status error: `{e}`")
+
+            return
+
+        if message.content.startswith("!delegate"):
+            user_text = message.content.replace("!delegate", "", 1).strip()
+            parts = user_text.split(maxsplit=2)
+
+            if len(parts) != 3:
+                await message.channel.send("Use `!delegate <plan-id> <step-id> <instruction>`.")
+                return
+
+            try:
+                plan_output = await asyncio.to_thread(run_plan_delegate, parts[0], parts[1], parts[2])
+                await send_text_response(message.channel, plan_output)
+            except Exception as e:
+                await message.channel.send(f"Delegate error: `{e}`")
+
+            return
+
+        if message.content.startswith("!plan-complete") or message.content.startswith("!plan-reopen"):
+            command = "!plan-complete" if message.content.startswith("!plan-complete") else "!plan-reopen"
+            user_text = message.content.replace(command, "", 1).strip()
+            parts = user_text.split(maxsplit=1)
+
+            if len(parts) != 2:
+                await message.channel.send(f"Use `{command} <plan-id> <step-id>`.")
+                return
+
+            status = "done" if command == "!plan-complete" else "todo"
+
+            try:
+                plan_output = await asyncio.to_thread(run_plan_step_update, parts[0], parts[1], status)
+                await send_text_response(message.channel, plan_output)
+            except Exception as e:
+                await message.channel.send(f"Plan update error: `{e}`")
+
+            return
+
+        if message.content.startswith("!plan-cancel"):
+            user_text = message.content.replace("!plan-cancel", "", 1).strip()
+
+            if not user_text:
+                await message.channel.send("Use `!plan-cancel <plan-id>`.")
+                return
+
+            try:
+                plan_state, plan_dir = load_plan_by_id(get_plan_workdir(), user_text)
+                plan_state.status = "cancelled"
+                write_plan_state(plan_dir, plan_state)
+                await send_text_response(message.channel, format_plan_detail(plan_state, plan_dir))
+            except Exception as e:
+                await message.channel.send(f"Plan cancel error: `{e}`")
 
             return
 

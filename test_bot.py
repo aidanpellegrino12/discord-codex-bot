@@ -2,6 +2,7 @@ import json
 import shutil
 import unittest
 import uuid
+import asyncio
 from pathlib import Path
 from unittest.mock import patch
 
@@ -168,11 +169,362 @@ class BotCommandTests(unittest.TestCase):
         self.assertIn("timeout", payload["active_blockers"])
         self.assertEqual(payload["recommended_next_action"], "retry with more time")
 
+    def test_usage_snapshot_estimates_tokens_and_detects_limits(self):
+        snapshot = bot.build_usage_snapshot(
+            prompt_text="abcd" * 10,
+            output_text="Codex stopped because a usage limit was reached.",
+            started_at="2026-04-25 20:00:00",
+            completed_at="2026-04-25 20:00:05",
+            duration_seconds=5.0,
+            timeout_seconds=30,
+        )
+
+        self.assertEqual(snapshot.prompt_chars, 40)
+        self.assertEqual(snapshot.estimated_prompt_tokens, 10)
+        self.assertTrue(snapshot.usage_limit_detected)
+        self.assertTrue(snapshot.is_estimated)
+
+    def test_render_progress_bar_handles_empty_partial_and_complete(self):
+        self.assertEqual(bot.render_progress_bar(0, 0, width=10), "[----------] 0%")
+        self.assertEqual(bot.render_progress_bar(1, 2, width=10), "[#####-----] 50%")
+        self.assertEqual(bot.render_progress_bar(3, 3, width=10), "[##########] 100%")
+
+    def test_plan_state_progress_counts_completed_steps(self):
+        plan = bot.PlanState(
+            id="plan-1",
+            title="Improve tracking",
+            task="Track plans",
+            steps=[
+                bot.PlanStep(id="step-1", title="Create state", status="done"),
+                bot.PlanStep(id="step-2", title="Render status", status="running"),
+            ],
+        )
+
+        self.assertEqual(plan.completed_steps(), 1)
+        self.assertEqual(plan.total_steps(), 2)
+        self.assertEqual(plan.progress_fraction(), 0.5)
+
+    def test_write_and_load_plan_state_persists_json_and_markdown(self):
+        workdir = self.make_workspace()
+        plan = bot.PlanState(
+            id="plan-20260425-tracking",
+            title="Tracking feature",
+            task="Implement tracking",
+            status="running",
+            summary="Track Codex work in Discord.",
+            steps=[
+                bot.PlanStep(
+                    id="step-1",
+                    title="Create state",
+                    status="done",
+                    acceptance_criteria=["Plans can be saved and loaded."],
+                ),
+                bot.PlanStep(id="step-2", title="Render progress"),
+            ],
+        )
+        plan_dir = bot.create_plan_dir(workdir, plan.id)
+
+        bot.write_plan_state(plan_dir, plan)
+        loaded = bot.load_plan_state(plan_dir)
+
+        self.assertEqual(loaded.id, plan.id)
+        self.assertEqual(loaded.steps[0].status, "done")
+        self.assertTrue((plan_dir / "plan.md").exists())
+        self.assertIn("Tracking feature", (plan_dir / "plan.md").read_text(encoding="utf-8"))
+
+    def test_create_stored_plan_adds_default_steps(self):
+        workdir = self.make_workspace()
+
+        plan, plan_dir = bot.create_stored_plan(workdir, "Improve Discord tracking")
+
+        self.assertTrue(plan.id.startswith("plan-"))
+        self.assertEqual(plan.title, "Improve Discord tracking")
+        self.assertEqual(len(plan.steps), len(bot.DEFAULT_PLAN_STEP_TITLES))
+        self.assertTrue((plan_dir / "plan.json").exists())
+
+    def test_list_plan_states_returns_newest_first(self):
+        workdir = self.make_workspace()
+        older = bot.PlanState(id="plan-old", title="Old", task="old", updated_at="2026-04-25 10:00:00")
+        newer = bot.PlanState(id="plan-new", title="New", task="new", updated_at="2026-04-25 11:00:00")
+        older_dir = bot.create_plan_dir(workdir, older.id)
+        newer_dir = bot.create_plan_dir(workdir, newer.id)
+        bot.write_plan_state(older_dir, older)
+        bot.write_plan_state(newer_dir, newer)
+        older.updated_at = "2026-04-25 10:00:00"
+        newer.updated_at = "2026-04-25 11:00:00"
+        bot.write_plan_state(older_dir, older)
+        bot.write_plan_state(newer_dir, newer)
+
+        plans = bot.list_plan_states(workdir)
+
+        self.assertEqual([plan.id for plan in plans], ["plan-new", "plan-old"])
+
+    def test_load_plan_by_id_allows_unique_prefix(self):
+        workdir = self.make_workspace()
+        plan, _ = bot.create_stored_plan(workdir, "Improve Discord tracking")
+
+        loaded, plan_dir = bot.load_plan_by_id(workdir, plan.id[:18])
+
+        self.assertEqual(loaded.id, plan.id)
+        self.assertEqual(plan_dir.name, plan.id)
+
+    def test_format_plan_list_includes_progress(self):
+        plan = bot.PlanState(
+            id="plan-1",
+            title="Tracking",
+            task="track",
+            steps=[
+                bot.PlanStep(id="step-1", title="one", status="done"),
+                bot.PlanStep(id="step-2", title="two"),
+            ],
+        )
+
+        output = bot.format_plan_list([plan])
+
+        self.assertIn("Stored plans", output)
+        self.assertIn("plan-1", output)
+        self.assertIn("(1/2)", output)
+
+    def test_update_stored_plan_step_marks_complete_and_reopen(self):
+        workdir = self.make_workspace()
+        plan, _ = bot.create_stored_plan(workdir, "Improve Discord tracking")
+
+        completed, _ = bot.update_stored_plan_step(workdir, plan.id, "step-01", "done")
+        reopened, _ = bot.update_stored_plan_step(workdir, plan.id, "step-01", "todo")
+
+        self.assertEqual(completed.steps[0].status, "done")
+        self.assertIsNotNone(completed.steps[0].completed_at)
+        self.assertEqual(reopened.steps[0].status, "todo")
+        self.assertIsNone(reopened.steps[0].completed_at)
+
+    def test_parse_plan_run_command_uses_defaults(self):
+        plan_id, minutes, interval_seconds, max_iterations = bot.parse_plan_run_command("plan-1")
+
+        self.assertEqual(plan_id, "plan-1")
+        self.assertEqual(minutes, bot.PLAN_RUN_DEFAULT_MINUTES)
+        self.assertEqual(interval_seconds, bot.PLAN_RUN_DEFAULT_INTERVAL_SECONDS)
+        self.assertEqual(max_iterations, bot.PLAN_RUN_MAX_ITERATIONS)
+
+    def test_parse_plan_step_result_reads_json(self):
+        result = bot.parse_plan_step_result(
+            json.dumps(
+                {
+                    "step_status": "done",
+                    "work_completed": "implemented it",
+                    "files_changed": ["bot.py"],
+                    "tests_run": ["just test"],
+                    "blockers": [],
+                    "usage_notes": "estimated",
+                    "next_step_recommendation": "continue",
+                }
+            )
+        )
+
+        self.assertEqual(result["step_status"], "done")
+        self.assertEqual(result["files_changed"], ["bot.py"])
+        self.assertEqual(result["tests_run"], ["just test"])
+
+    @patch("bot.time.sleep")
+    @patch("bot.get_repo_snapshot")
+    @patch("bot.run_codex_prompt")
+    def test_run_plan_until_complete_advances_first_step(self, mock_run_codex_prompt, mock_get_repo_snapshot, _):
+        workdir = self.make_workspace()
+        plan, _ = bot.create_stored_plan(workdir, "Improve Discord tracking")
+        mock_get_repo_snapshot.return_value = "snapshot"
+        mock_run_codex_prompt.return_value = json.dumps(
+            {
+                "step_status": "done",
+                "work_completed": "inspected implementation",
+                "files_changed": [],
+                "tests_run": ["just test"],
+                "blockers": [],
+                "usage_notes": "estimated",
+                "next_step_recommendation": "next step",
+            }
+        )
+        progress_updates: list[str] = []
+
+        with patch.object(bot, "CODEX_WORKDIR", str(workdir)):
+            summary = bot.run_plan_until_complete(
+                plan.id,
+                max_minutes=1,
+                interval_seconds=1,
+                max_iterations=1,
+                progress_callback=progress_updates.append,
+            )
+            loaded, _ = bot.load_plan_by_id(workdir, plan.id)
+
+        self.assertEqual(loaded.steps[0].status, "done")
+        self.assertIn("Plan run finished.", summary)
+        self.assertTrue(progress_updates)
+        self.assertIn("Plan run progress", progress_updates[0])
+
+    @patch("bot.get_repo_snapshot")
+    @patch("bot.run_codex_prompt")
+    def test_run_plan_until_complete_blocks_on_usage_limit(self, mock_run_codex_prompt, mock_get_repo_snapshot):
+        workdir = self.make_workspace()
+        plan, _ = bot.create_stored_plan(workdir, "Improve Discord tracking")
+        mock_get_repo_snapshot.return_value = "snapshot"
+        mock_run_codex_prompt.return_value = "Codex stopped because usage limit was reached."
+
+        with patch.object(bot, "CODEX_WORKDIR", str(workdir)):
+            summary = bot.run_plan_until_complete(plan.id, max_minutes=1, interval_seconds=1, max_iterations=1)
+            loaded, _ = bot.load_plan_by_id(workdir, plan.id)
+
+        self.assertEqual(loaded.status, "blocked")
+        self.assertEqual(loaded.steps[0].status, "blocked")
+        self.assertIn("usage limit detected", summary)
+
+    def test_run_plan_delegate_adds_note_and_marks_running(self):
+        workdir = self.make_workspace()
+        plan, _ = bot.create_stored_plan(workdir, "Improve Discord tracking")
+
+        with patch.object(bot, "CODEX_WORKDIR", str(workdir)):
+            output = bot.run_plan_delegate(plan.id, "step-01", "Focus on tests")
+            loaded, _ = bot.load_plan_by_id(workdir, plan.id)
+
+        self.assertIn("Delegated note added", output)
+        self.assertIn("Focus on tests", loaded.steps[0].notes)
+        self.assertEqual(loaded.steps[0].status, "running")
+
+    def test_format_plan_board_groups_by_status(self):
+        output = bot.format_plan_board(
+            [
+                bot.PlanState(id="plan-a", title="A", task="a", status="todo"),
+                bot.PlanState(id="plan-b", title="B", task="b", status="blocked"),
+            ]
+        )
+
+        self.assertIn("[todo]", output)
+        self.assertIn("[blocked]", output)
+        self.assertIn("plan-a", output)
+        self.assertIn("plan-b", output)
+
+    def test_usage_snapshot_persistence_and_report(self):
+        workdir = self.make_workspace()
+        snapshot = bot.CodexUsageSnapshot(
+            started_at="2026-04-25 20:00:00",
+            duration_seconds=2.5,
+            estimated_prompt_tokens=10,
+            estimated_output_tokens=4,
+        )
+
+        bot.write_usage_snapshot(workdir, snapshot)
+        loaded = bot.load_usage_snapshots(workdir)
+        report = bot.format_usage_report(loaded)
+
+        self.assertEqual(len(loaded), 1)
+        self.assertIn("Local Codex usage summary", report)
+        self.assertIn("Estimated prompt tokens: 10", report)
+
+    def test_find_status_channel_matches_name_or_id(self):
+        class Channel:
+            def __init__(self, name, channel_id):
+                self.name = name
+                self.id = channel_id
+
+        class Guild:
+            text_channels = [Channel("plan-status", 123)]
+
+        with patch.object(bot, "PLAN_STATUS_CHANNEL", "plan-status"):
+            self.assertEqual(bot.find_status_channel(Guild()).name, "plan-status")
+        with patch.object(bot, "PLAN_STATUS_CHANNEL", "123"):
+            self.assertEqual(bot.find_status_channel(Guild()).id, 123)
+
+    def test_maybe_create_plan_thread_uses_channel_when_disabled(self):
+        class Channel:
+            id = 111
+
+            async def create_thread(self, name):
+                raise AssertionError("should not create thread when disabled")
+
+        channel = Channel()
+        plan = bot.PlanState(id="plan-1", title="Plan", task="task")
+
+        with patch.object(bot, "PLAN_CREATE_CHANNELS", False):
+            result = asyncio.run(bot.maybe_create_plan_thread(channel, plan))
+
+        self.assertIs(result, channel)
+
+    def test_run_plan_create_list_and_show_use_plan_workdir(self):
+        workdir = self.make_workspace()
+
+        with patch.object(bot, "CODEX_WORKDIR", str(workdir)):
+            created = bot.run_plan_create("Improve Discord tracking")
+            listed = bot.run_plan_list()
+            plan_id = bot.list_plan_states(workdir)[0].id
+            shown = bot.run_plan_show(plan_id)
+
+        self.assertIn("Created stored plan.", created)
+        self.assertIn(plan_id, listed)
+        self.assertIn("Improve Discord tracking", shown)
+
+    def test_format_plan_progress_panel_stays_under_discord_limit(self):
+        plan = bot.PlanState(
+            id="plan-long",
+            title="Long plan",
+            task="Track many steps",
+            steps=[bot.PlanStep(id=f"step-{index}", title="x" * 100) for index in range(50)],
+        )
+
+        panel = bot.format_plan_progress_panel(plan, limit=300)
+
+        self.assertLessEqual(len(panel), 300)
+        self.assertIn("Plan plan-long", panel)
+
+    def test_format_loop_progress_panel_uses_structured_latest_iteration(self):
+        state = bot.LoopRunState(task="inspect files", duration_minutes=1.0, interval_seconds=30)
+        state.iterations.append(
+            bot.LoopIterationState(
+                1,
+                30,
+                20,
+                "snapshot",
+                "prompt",
+                status="completed",
+                work_completed="updated state",
+                blockers=[],
+                next_action="run tests",
+                validation_status="passed",
+            )
+        )
+
+        panel = bot.format_loop_progress_panel(state, Path("loop-run"))
+
+        self.assertIn("Codex loop progress", panel)
+        self.assertIn("updated state", panel)
+        self.assertIn("Validation: passed", panel)
+        self.assertIn("Artifacts: loop-run", panel)
+        self.assertLessEqual(len(panel), bot.DISCORD_MESSAGE_LIMIT)
+
+    def test_loop_run_state_serializes_usage_snapshot(self):
+        state = bot.LoopRunState(
+            task="inspect",
+            duration_minutes=1.0,
+            interval_seconds=30,
+            usage_snapshot=bot.CodexUsageSnapshot(prompt_chars=8, estimated_prompt_tokens=2),
+        )
+        data = json.loads(json.dumps(bot.asdict(state)))
+
+        loaded = bot.LoopRunState.from_dict(data)
+
+        self.assertIsNotNone(loaded.usage_snapshot)
+        self.assertEqual(loaded.usage_snapshot.estimated_prompt_tokens, 2)
+
     def test_build_codex_prompt_mentions_local_venv(self):
         prompt = bot.build_codex_prompt("inspect files")
 
         self.assertIn(".venv\\Scripts\\python.exe", prompt)
+        self.assertIn("AGENTS.md", prompt)
+        self.assertIn("docs/codex/code_review.md", prompt)
         self.assertIn("inspect files", prompt)
+
+    def test_build_codex_guidance_context_lists_workflow_files(self):
+        context = bot.build_codex_guidance_context()
+
+        self.assertIn("AGENTS.md", context)
+        self.assertIn("docs/codex/code_review.md", context)
+        self.assertIn("docs/codex/plan-template.md", context)
 
     @patch("bot.get_repo_snapshot")
     def test_build_loop_iteration_prompt_requests_json_only(self, mock_snapshot):
@@ -196,6 +548,7 @@ class BotCommandTests(unittest.TestCase):
 
         self.assertEqual(output, "plan")
         self.assertIn("Create an implementation plan", mock_run_codex_prompt.call_args.args[0])
+        self.assertIn("docs/codex/plan-template.md", mock_run_codex_prompt.call_args.args[0])
         self.assertIn("snapshot", mock_run_codex_prompt.call_args.args[0])
 
     def test_summarize_iteration_for_discord_is_compact(self):
@@ -205,6 +558,25 @@ class BotCommandTests(unittest.TestCase):
 
         self.assertIn("Iteration 2 complete.", summary)
         self.assertIn("Changed files", summary)
+
+    def test_summarize_iteration_for_discord_prefers_structured_state(self):
+        iteration = bot.LoopIterationState(
+            2,
+            30,
+            20,
+            "snapshot",
+            "prompt",
+            status="completed",
+            result='{"work_completed": "raw json"}',
+            work_completed="made concise progress",
+            next_action="continue",
+            validation_status="passed",
+        )
+
+        summary = bot.summarize_iteration_for_discord(2, iteration.result, iteration)
+
+        self.assertIn("made concise progress", summary)
+        self.assertNotIn("raw json", summary)
 
     def test_build_loop_summary_uses_structured_run_state(self):
         state = bot.LoopRunState(task="inspect files", duration_minutes=0.5, interval_seconds=15)
@@ -226,6 +598,7 @@ class BotCommandTests(unittest.TestCase):
         summary = bot.build_loop_summary(state, Path("loop-run"))
 
         self.assertIn("Codex loop finished after 1 iteration(s)", summary)
+        self.assertIn("Progress summary", summary)
         self.assertIn("Work completed: iteration result", summary)
         self.assertIn("Final report\nfinal report", summary)
 
@@ -295,6 +668,8 @@ class BotCommandTests(unittest.TestCase):
         self.assertEqual(mock_run_codex_prompt.call_args_list[0].kwargs["timeout_seconds"], 3)
         self.assertEqual(mock_run_codex_prompt.call_args_list[1].kwargs["timeout_seconds"], 3)
         self.assertEqual(len(progress_updates), 2)
+        self.assertIn("Codex loop progress", progress_updates[0])
+        self.assertNotIn('"work_completed"', progress_updates[0])
         self.assertGreaterEqual(mock_write_loop_artifact.call_count, 4)
         self.assertGreaterEqual(mock_write_loop_state.call_count, 6)
         mock_write_loop_metadata.assert_called_once()

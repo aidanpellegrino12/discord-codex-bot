@@ -1,0 +1,22 @@
+# Safe default Codex config for this project.
+#
+# Use this when you want normal edits inside the current project and approval
+# prompts before crossing repository boundaries.
+
+sandbox_mode = "workspace-write"
+approval_policy = "on-request"
+
+[sandbox_workspace_write]
+network_access = false
+
+# Optional: deny access to especially sensitive files.
+#
+# [permissions.workspace.filesystem]
+# ":project_roots" = { "." = "write", "**/*.env" = "none" }
+# glob_scan_max_depth = 3
+
+# Optional: read-only review profile.
+#
+# [profiles.review]
+# sandbox_mode = "read-only"
+# approval_policy = "on-request"

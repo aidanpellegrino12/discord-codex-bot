@@ -3,5 +3,7 @@ __pycache__/
 *.pyc
 .env
 .codex-loop/
+.codex-plans/
+.codex-usage/
 test-workdir*/
 .test-workspaces/
