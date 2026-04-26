@@ -30,8 +30,8 @@ FINAL_REPORT_TIMEOUT_SECONDS = int(os.getenv("FINAL_REPORT_TIMEOUT_SECONDS", "30
 PLAN_CREATE_CHANNELS = os.getenv("PLAN_CREATE_CHANNELS", "false").lower() == "true"
 PLAN_CHANNEL_CATEGORY = os.getenv("PLAN_CHANNEL_CATEGORY", "")
 PLAN_STATUS_CHANNEL = os.getenv("PLAN_STATUS_CHANNEL", "")
-PLAN_RUN_DEFAULT_MINUTES = float(os.getenv("PLAN_RUN_DEFAULT_MINUTES", "5"))
-PLAN_RUN_DEFAULT_INTERVAL_SECONDS = int(os.getenv("PLAN_RUN_DEFAULT_INTERVAL_SECONDS", "60"))
+PLAN_RUN_DEFAULT_MINUTES = float(os.getenv("PLAN_RUN_DEFAULT_MINUTES", "15"))
+PLAN_RUN_DEFAULT_INTERVAL_SECONDS = int(os.getenv("PLAN_RUN_DEFAULT_INTERVAL_SECONDS", "300"))
 PLAN_RUN_MAX_ITERATIONS = int(os.getenv("PLAN_RUN_MAX_ITERATIONS", "8"))
 
 INSTRUCTIONS_FILE = "project_instructions.md"
@@ -434,14 +434,48 @@ def create_loop_run_dir(workdir: Path) -> Path:
 
 
 def normalize_plan_title(task: str) -> str:
+    title = extract_plan_headline(task)
+    if not title:
+        return "Untitled plan"
+    if title[0].islower():
+        title = title[0].upper() + title[1:]
+    return truncate_plan_text(title, PLAN_TITLE_MAX_LENGTH)
+
+
+def extract_plan_headline(task: str) -> str:
     first_line = next((line.strip() for line in task.splitlines() if line.strip()), "")
-    title = re.sub(r"\s+", " ", first_line).strip()
-    return title[:PLAN_TITLE_MAX_LENGTH].rstrip() or "Untitled plan"
+    return re.sub(r"\s+", " ", first_line).strip()
+
+
+def truncate_plan_text(text: str, max_length: int) -> str:
+    if len(text) <= max_length:
+        return text
+
+    suffix = "..."
+    cutoff = max_length - len(suffix)
+    raw_candidate = text[:cutoff]
+    candidate = raw_candidate.rstrip(" ,;:-")
+    truncated_mid_token = candidate == raw_candidate and cutoff < len(text) and text[cutoff].isalnum()
+    if truncated_mid_token:
+        boundary = max(candidate.rfind(" "), candidate.rfind("/"), candidate.rfind("-"))
+        if boundary >= max(0, cutoff - 20):
+            candidate = candidate[:boundary]
+    return candidate.rstrip(" ,;:-") + suffix
 
 
 def slugify_plan_title(title: str, max_length: int = PLAN_SLUG_MAX_LENGTH) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
-    return slug[:max_length].strip("-") or "plan"
+    if len(slug) <= max_length:
+        return slug or "plan"
+
+    parts = [part for part in slug.split("-") if part]
+    shortened = ""
+    for part in parts:
+        candidate = f"{shortened}-{part}" if shortened else part
+        if len(candidate) > max_length:
+            break
+        shortened = candidate
+    return shortened or slug[:max_length].strip("-") or "plan"
 
 
 def create_plan_id(title: str) -> str:
@@ -451,7 +485,9 @@ def create_plan_id(title: str) -> str:
 def build_plan_thread_name(plan_state: PlanState) -> str:
     timestamp = plan_state.id.replace("plan-", "", 1).split("-", 2)[:2]
     short_id = "-".join(timestamp) if len(timestamp) == 2 else plan_state.id.replace("plan-", "", 1)[:15]
-    slug = slugify_plan_title(plan_state.title, max_length=48)
+    task_headline = extract_plan_headline(plan_state.task)
+    slug_source = task_headline if plan_state.title.endswith("...") and task_headline else plan_state.title
+    slug = slugify_plan_title(slug_source, max_length=48)
     thread_name = f"plan-{short_id}-{slug}"
     return thread_name[:DISCORD_THREAD_NAME_MAX_LENGTH].strip("-") or "plan"
 
@@ -592,6 +628,30 @@ def render_progress_bar(completed: int, total: int, width: int = PROGRESS_BAR_WI
     return f"[{'#' * filled}{'-' * (width - filled)}] {percent}%"
 
 
+def format_number_for_display(value: float) -> str:
+    return str(int(value)) if float(value).is_integer() else str(value)
+
+
+def format_plan_run_budget(minutes: float, interval_seconds: int, max_iterations: int) -> str:
+    return (
+        f"{format_number_for_display(minutes)} minute(s) total, "
+        f"up to {interval_seconds} second(s) per iteration, "
+        f"{max_iterations} iteration(s) max"
+    )
+
+
+def build_plan_run_command(
+    plan_id: str,
+    minutes: float = PLAN_RUN_DEFAULT_MINUTES,
+    interval_seconds: int = PLAN_RUN_DEFAULT_INTERVAL_SECONDS,
+    max_iterations: int = PLAN_RUN_MAX_ITERATIONS,
+) -> str:
+    return (
+        f"!plan-run {plan_id} "
+        f"{format_number_for_display(minutes)} {interval_seconds} {max_iterations}"
+    )
+
+
 def format_plan_progress_panel(plan_state: PlanState, limit: int = DISCORD_MESSAGE_LIMIT) -> str:
     completed = plan_state.completed_steps()
     total = plan_state.total_steps()
@@ -612,6 +672,14 @@ def format_plan_progress_panel(plan_state: PlanState, limit: int = DISCORD_MESSA
     if len(panel) <= limit:
         return panel
     return panel[: limit - 3].rstrip() + "..."
+
+
+def is_timeout_step_note(note: str) -> bool:
+    return note.startswith("Codex timed out after")
+
+
+def is_timeout_blocked_step(step: Optional["PlanStep"]) -> bool:
+    return bool(step and step.status == "blocked" and is_timeout_step_note(step.notes))
 
 
 def format_loop_progress_panel(
@@ -731,7 +799,7 @@ def load_plan_by_id(workdir: Path, plan_id: str) -> tuple[PlanState, Path]:
 
 def create_default_plan(task: str) -> PlanState:
     title = normalize_plan_title(task)
-    plan_id = create_plan_id(title)
+    plan_id = create_plan_id(extract_plan_headline(task) or title)
     steps = [
         PlanStep(
             id=f"step-{index:02d}",
@@ -759,6 +827,19 @@ def create_stored_plan(workdir: Path, task: str) -> tuple[PlanState, Path]:
     plan_state.id = plan_dir.name
     write_plan_state(plan_dir, plan_state)
     return plan_state, plan_dir
+
+
+def format_plan_delivery_note(created_thread: bool = False) -> str:
+    if created_thread:
+        channel_note = "Delivery: created a dedicated plan thread."
+    elif PLAN_CREATE_CHANNELS:
+        channel_note = "Delivery: using the current channel because thread creation was unavailable."
+    else:
+        channel_note = "Delivery: using the current channel. Enable plan threads with `PLAN_CREATE_CHANNELS=true`."
+
+    if PLAN_STATUS_CHANNEL:
+        return f"{channel_note} Status rollups are enabled."
+    return channel_note
 
 
 def format_plan_list(plans: list[PlanState], limit: int = DISCORD_MESSAGE_LIMIT) -> str:
@@ -897,14 +978,78 @@ def parse_plan_step_result(raw_result: str) -> dict:
 def format_plan_step_timeout_note(timeout_seconds: int) -> str:
     return (
         f"Codex timed out after {timeout_seconds} seconds. "
-        "Rerun `!plan-run` with a larger interval or more total minutes."
+        "Rerun `!plan-run` with a larger interval or more total minutes. "
+        "Timeout-only blocks resume automatically on the next run."
     )
+
+
+def maybe_resume_timeout_blocked_step(plan_state: PlanState) -> Optional[PlanStep]:
+    step = get_active_plan_step(plan_state)
+    if not is_timeout_blocked_step(step):
+        return None
+
+    set_plan_step_status(plan_state, step.id, "todo")
+    return step
+
+
+def build_plan_run_next_action(
+    plan_state: PlanState,
+    minutes: float,
+    interval_seconds: int,
+    max_iterations: int,
+) -> str:
+    active_step = get_active_plan_step(plan_state)
+    suggested_run = build_plan_run_command(plan_state.id, minutes, interval_seconds, max_iterations)
+
+    if plan_state.status == "done":
+        return "Plan is complete."
+    if plan_state.status == "cancelled":
+        return "Plan is cancelled."
+    if active_step and is_timeout_blocked_step(active_step):
+        return f"Rerun `{suggested_run}` to retry the timed-out step with a larger budget if needed."
+    if active_step and active_step.status == "blocked":
+        return (
+            f"Address the blocker on `{active_step.id}`, then use "
+            f"`!plan-reopen {plan_state.id} {active_step.id}` before rerunning `{suggested_run}`."
+        )
+    return f"Run `{suggested_run}` to continue the next step."
+
+
+def format_plan_run_start(
+    plan_state: PlanState,
+    active_step: Optional[PlanStep],
+    minutes: float,
+    interval_seconds: int,
+    max_iterations: int,
+    run_dir: Optional[Path] = None,
+    resumed_timeout_step: bool = False,
+) -> str:
+    lines = [
+        "Starting stored plan run",
+        f"Plan: {plan_state.id}",
+        f"Budget: {format_plan_run_budget(minutes, interval_seconds, max_iterations)}",
+    ]
+    if active_step:
+        lines.append(f"Target: {active_step.id} [{active_step.status}] {active_step.title}")
+        if resumed_timeout_step:
+            lines.append("Resume: automatically reopened this step because the previous block was only a timeout.")
+        elif active_step.status == "blocked":
+            lines.append("Resume: this step is still blocked and may need `!plan-reopen` after the blocker is addressed.")
+        if active_step.notes:
+            lines.append(f"Notes: {active_step.notes}")
+    lines.append(f"Next: {build_plan_run_next_action(plan_state, minutes, interval_seconds, max_iterations)}")
+    if run_dir:
+        lines.extend(["", f"Artifacts: {run_dir}"])
+    return "\n".join(lines)
 
 
 def format_plan_run_progress(
     plan_state: PlanState,
     active_step: Optional[PlanStep],
     iteration: int,
+    minutes: float,
+    interval_seconds: int,
+    max_iterations: int,
     run_dir: Optional[Path] = None,
 ) -> str:
     lines = [
@@ -913,6 +1058,7 @@ def format_plan_run_progress(
         f"Status: {plan_state.status}",
         f"Progress: {render_progress_bar(plan_state.completed_steps(), plan_state.total_steps())} "
         f"({plan_state.completed_steps()}/{plan_state.total_steps()})",
+        f"Budget: {format_plan_run_budget(minutes, interval_seconds, max_iterations)}",
         f"Iteration: {iteration}",
     ]
     if active_step:
@@ -924,14 +1070,25 @@ def format_plan_run_progress(
     return "\n".join(lines)
 
 
-def build_plan_run_summary(plan_state: PlanState, run_dir: Path, iterations: int, reason: str) -> str:
+def build_plan_run_summary(
+    plan_state: PlanState,
+    run_dir: Path,
+    iterations: int,
+    reason: str,
+    minutes: float,
+    interval_seconds: int,
+    max_iterations: int,
+) -> str:
     return "\n".join(
         [
             "Plan run finished.",
             f"Reason: {reason}",
             f"Iterations: {iterations}",
+            f"Budget: {format_plan_run_budget(minutes, interval_seconds, max_iterations)}",
             "",
             format_plan_detail(plan_state, run_dir.parent.parent if run_dir.parent.name == "runs" else None),
+            "",
+            f"Next: {build_plan_run_next_action(plan_state, minutes, interval_seconds, max_iterations)}",
             "",
             f"Run artifacts: {run_dir}",
         ]
@@ -957,9 +1114,24 @@ def run_plan_until_complete(
     run_dir = create_plan_run_dir(plan_dir)
     run_id = run_dir.name
     plan_state.run_ids.append(run_id)
+    resumed_timeout_step = maybe_resume_timeout_blocked_step(plan_state) is not None
+    write_plan_state(plan_dir, plan_state)
     deadline = time.time() + max_minutes * 60
     iterations = 0
     stop_reason = "completed"
+
+    if progress_callback:
+        progress_callback(
+            format_plan_run_start(
+                plan_state,
+                get_active_plan_step(plan_state),
+                max_minutes,
+                interval_seconds,
+                max_iterations,
+                run_dir=run_dir,
+                resumed_timeout_step=resumed_timeout_step,
+            )
+        )
 
     while iterations < max_iterations and time.time() < deadline:
         active_step = get_active_plan_step(plan_state)
@@ -978,7 +1150,17 @@ def run_plan_until_complete(
         plan_state.active_step_index = max(0, plan_state.steps.index(active_step))
         write_plan_state(plan_dir, plan_state)
         if progress_callback:
-            progress_callback(format_plan_run_progress(plan_state, active_step, iterations, run_dir))
+            progress_callback(
+                format_plan_run_progress(
+                    plan_state,
+                    active_step,
+                    iterations,
+                    max_minutes,
+                    interval_seconds,
+                    max_iterations,
+                    run_dir,
+                )
+            )
 
         repo_snapshot = get_repo_snapshot(workdir)
         prompt = build_plan_step_prompt(plan_state, active_step, repo_snapshot)
@@ -1047,7 +1229,17 @@ def run_plan_until_complete(
 
         write_plan_state(plan_dir, plan_state)
         if progress_callback:
-            progress_callback(format_plan_run_progress(plan_state, active_step, iterations, run_dir))
+            progress_callback(
+                format_plan_run_progress(
+                    plan_state,
+                    active_step,
+                    iterations,
+                    max_minutes,
+                    interval_seconds,
+                    max_iterations,
+                    run_dir,
+                )
+            )
 
         if plan_state.status == "blocked":
             break
@@ -1069,7 +1261,15 @@ def run_plan_until_complete(
         stop_reason = "all steps complete"
 
     write_plan_state(plan_dir, plan_state)
-    summary = build_plan_run_summary(plan_state, run_dir, iterations, stop_reason)
+    summary = build_plan_run_summary(
+        plan_state,
+        run_dir,
+        iterations,
+        stop_reason,
+        max_minutes,
+        interval_seconds,
+        max_iterations,
+    )
     write_loop_artifact(run_dir, "summary.txt", summary)
     return summary
 
@@ -1695,6 +1895,8 @@ def run_plan_create(task: str) -> str:
             "",
             format_plan_detail(plan_state, plan_dir),
             "",
+            format_plan_delivery_note(),
+            "",
             f"Next: `!plan-run {plan_state.id}` when ready.",
         ]
     )
@@ -1706,7 +1908,13 @@ def run_plan_list() -> str:
 
 def run_plan_show(plan_id: str) -> str:
     plan_state, plan_dir = load_plan_by_id(get_plan_workdir(), plan_id)
-    return format_plan_detail(plan_state, plan_dir)
+    return "\n".join(
+        [
+            format_plan_detail(plan_state, plan_dir),
+            "",
+            f"Next: {build_plan_run_next_action(plan_state, PLAN_RUN_DEFAULT_MINUTES, PLAN_RUN_DEFAULT_INTERVAL_SECONDS, PLAN_RUN_MAX_ITERATIONS)}",
+        ]
+    )
 
 
 def run_plan_step_update(plan_id: str, step_id: str, status: str) -> str:
@@ -1718,7 +1926,10 @@ def run_plan_step_update(plan_id: str, step_id: str, status: str) -> str:
         verb = "reopened"
     elif status == "cancelled":
         verb = "cancelled"
-    return "\n".join([f"Step {verb}: {step_id}", "", format_plan_detail(plan_state, plan_dir)])
+    lines = [f"Step {verb}: {step_id}", "", format_plan_detail(plan_state, plan_dir)]
+    if status == "todo":
+        lines.extend(["", f"Next: `{build_plan_run_command(plan_state.id)}` to resume work on this plan."])
+    return "\n".join(lines)
 
 
 def parse_plan_run_command(user_text: str) -> tuple[str, float, int, int]:
@@ -1731,6 +1942,17 @@ def parse_plan_run_command(user_text: str) -> tuple[str, float, int, int]:
     interval_seconds = int(parts[2]) if len(parts) > 2 else PLAN_RUN_DEFAULT_INTERVAL_SECONDS
     max_iterations = int(parts[3]) if len(parts) > 3 else PLAN_RUN_MAX_ITERATIONS
     return plan_id, minutes, interval_seconds, max_iterations
+
+
+def format_plan_run_launch_note(user_text: str) -> str:
+    plan_id, minutes, interval_seconds, max_iterations = parse_plan_run_command(user_text)
+    return "\n".join(
+        [
+            "Starting stored plan with Codex...",
+            f"Budget: {format_plan_run_budget(minutes, interval_seconds, max_iterations)}",
+            f"Plan command: `{build_plan_run_command(plan_id, minutes, interval_seconds, max_iterations)}`",
+        ]
+    )
 
 
 def run_plan_run(
@@ -1781,6 +2003,14 @@ def format_plan_board(plans: list[PlanState], limit: int = DISCORD_MESSAGE_LIMIT
                 f"- {plan.id} {render_progress_bar(plan.completed_steps(), plan.total_steps(), width=10)} "
                 f"({plan.completed_steps()}/{plan.total_steps()}) {plan.title}"
             )
+
+    if any(plan.status == "blocked" for plan in plans):
+        lines.extend(
+            [
+                "",
+                "Tip: timeout-only blocked plans can be retried with `!plan-run`; other blocked steps usually need `!plan-reopen` after the blocker is addressed.",
+            ]
+        )
 
     output = "\n".join(lines)
     if len(output) <= limit:
@@ -1975,17 +2205,20 @@ def create_client() -> discord.Client:
                 if target_channel is not message.channel:
                     plan_state.discord_thread_id = get_discord_object_id(target_channel)
                 write_plan_state(plan_dir, plan_state)
+                created_thread = target_channel is not message.channel
                 plan_output = "\n".join(
                     [
                         "Created stored plan.",
                         "",
                         format_plan_detail(plan_state, plan_dir),
                         "",
+                        format_plan_delivery_note(created_thread=created_thread),
+                        "",
                         f"Next: `!plan-run {plan_state.id}` when ready.",
                     ]
                 )
                 await send_text_response(target_channel, plan_output)
-                if target_channel is not message.channel:
+                if created_thread:
                     await message.channel.send(f"Created plan thread for `{plan_state.id}`.")
                 await send_status_rollup(message, format_plan_list([plan_state]))
             except Exception as e:
@@ -2020,7 +2253,13 @@ def create_client() -> discord.Client:
                 )
                 return
 
-            await message.channel.send("Running stored plan with Codex...")
+            try:
+                await send_text_response(message.channel, format_plan_run_launch_note(user_text))
+            except ValueError:
+                await message.channel.send(
+                    "Use `!plan-run <plan-id> [minutes] [interval-seconds] [max-iterations]`."
+                )
+                return
 
             try:
                 plan_output = await run_plan_with_updates(message.channel, user_text)

@@ -20,9 +20,9 @@ This file is provided context for `!ask` and direct mention responses.
 - `!plan-list` lists stored plans with status and progress bars.
 - `!plan-show <plan-id>` shows one stored plan, including its steps, status, progress bar, and artifact path.
 - `!plan-status <plan-id>` is an alias-style status command that shows the same details as `!plan-show`.
-- `!plan-run <plan-id> [minutes] [interval-seconds] [max-iterations]` runs Codex against the first incomplete plan step until it completes, blocks, hits usage/rate limits, reaches the time limit, or reaches the iteration limit.
+- `!plan-run <plan-id> [minutes] [interval-seconds] [max-iterations]` runs Codex against the first incomplete plan step until it completes, blocks, hits usage/rate limits, reaches the time limit, or reaches the iteration limit. The default budget is 15 minutes total, 300 seconds per iteration, and 8 iterations max unless overridden by environment variables or command arguments.
 - `!plan-complete <plan-id> <step-id>` manually marks a plan step as done.
-- `!plan-reopen <plan-id> <step-id>` manually reopens a completed step by setting it back to `todo`.
+- `!plan-reopen <plan-id> <step-id>` manually reopens a step by setting it back to `todo`.
 - `!plan-cancel <plan-id>` marks a stored plan as cancelled without deleting artifacts.
 - `!delegate <plan-id> <step-id> <instruction>` adds a delegation note to a step and marks that step/plan as running if it was still todo.
 - `!plan-board` lists stored plans grouped by status such as todo, running, blocked, done, and cancelled.
@@ -37,3 +37,4 @@ This file is provided context for `!ask` and direct mention responses.
 - Codex loop artifacts are stored locally under `.codex-loop/`.
 - Usage snapshots are stored locally under `.codex-usage/`.
 - Local token counts are estimates unless Codex CLI exposes authoritative usage data.
+- If a plan step times out, the bot marks it blocked so it does not appear to hang forever. Rerunning `!plan-run` retries timeout-only blocks automatically; other blockers usually need `!plan-reopen` after the issue is addressed.

@@ -249,17 +249,46 @@ class BotCommandTests(unittest.TestCase):
         )
         self.assertEqual(bot.normalize_plan_title(" \n\t "), "Untitled plan")
 
+    def test_normalize_plan_title_truncates_at_word_boundary(self):
+        title = bot.normalize_plan_title(
+            "clean up the plan creation system, specifically better naming and deployment strategies"
+        )
+
+        self.assertEqual(title, "Clean up the plan creation system, specifically better naming and deployment...")
+        self.assertLessEqual(len(title), bot.PLAN_TITLE_MAX_LENGTH)
+
     def test_build_plan_thread_name_uses_timestamp_and_slug(self):
         plan = bot.PlanState(
             id="plan-20260426-182019-clean-up-the-plan-creation-system-specif",
-            title="clean up the plan creation system, specifically better naming and deployment str",
-            task="task",
+            title="Clean up the plan creation system, specifically better naming and deployment...",
+            task="clean up the plan creation system, specifically better naming and deployment strategies",
         )
 
         thread_name = bot.build_plan_thread_name(plan)
 
         self.assertTrue(thread_name.startswith("plan-20260426-182019-clean-up-the-plan-creation-system"))
         self.assertLessEqual(len(thread_name), bot.DISCORD_THREAD_NAME_MAX_LENGTH)
+
+    def test_format_plan_delivery_note_describes_current_mode(self):
+        with patch.object(bot, "PLAN_CREATE_CHANNELS", False), patch.object(bot, "PLAN_STATUS_CHANNEL", ""):
+            self.assertIn("using the current channel", bot.format_plan_delivery_note())
+
+        with patch.object(bot, "PLAN_CREATE_CHANNELS", True), patch.object(bot, "PLAN_STATUS_CHANNEL", "plan-status"):
+            note = bot.format_plan_delivery_note(created_thread=False)
+
+        self.assertIn("thread creation was unavailable", note)
+        self.assertIn("Status rollups are enabled.", note)
+
+    def test_format_plan_run_budget_uses_readable_values(self):
+        budget = bot.format_plan_run_budget(15.0, 300, 8)
+
+        self.assertEqual(budget, "15 minute(s) total, up to 300 second(s) per iteration, 8 iteration(s) max")
+
+    def test_format_plan_run_launch_note_includes_resolved_command(self):
+        note = bot.format_plan_run_launch_note("plan-1 12 180 4")
+
+        self.assertIn("Budget: 12 minute(s) total", note)
+        self.assertIn("!plan-run plan-1 12 180 4", note)
 
     def test_list_plan_states_returns_newest_first(self):
         workdir = self.make_workspace()
@@ -376,7 +405,9 @@ class BotCommandTests(unittest.TestCase):
         self.assertEqual(loaded.steps[0].status, "done")
         self.assertIn("Plan run finished.", summary)
         self.assertTrue(progress_updates)
-        self.assertIn("Plan run progress", progress_updates[0])
+        self.assertIn("Starting stored plan run", progress_updates[0])
+        self.assertIn("Plan run progress", progress_updates[1])
+        self.assertIn("Budget: 1 minute(s) total, up to 1 second(s) per iteration, 1 iteration(s) max", progress_updates[1])
 
     @patch("bot.time.sleep")
     @patch("bot.get_repo_snapshot")
@@ -460,6 +491,43 @@ class BotCommandTests(unittest.TestCase):
         self.assertEqual(loaded.steps[0].status, "blocked")
         self.assertIn("larger interval", loaded.steps[0].notes)
         self.assertIn("timed out on step-01", summary)
+        self.assertIn("Timeout-only blocks resume automatically", loaded.steps[0].notes)
+
+    @patch("bot.get_repo_snapshot")
+    @patch("bot.run_codex_prompt")
+    def test_run_plan_until_complete_auto_resumes_timeout_blocked_step(self, mock_run_codex_prompt, mock_get_repo_snapshot):
+        workdir = self.make_workspace()
+        plan, plan_dir = bot.create_stored_plan(workdir, "Improve Discord tracking")
+        plan.steps[0].status = "blocked"
+        plan.steps[0].notes = "Codex timed out after 60 seconds. Rerun `!plan-run` with a larger interval or more total minutes."
+        plan.status = "blocked"
+        bot.write_plan_state(plan_dir, plan)
+        mock_get_repo_snapshot.return_value = "snapshot"
+        mock_run_codex_prompt.return_value = json.dumps(
+            {
+                "step_status": "done",
+                "work_completed": "retried after timeout",
+                "files_changed": [],
+                "tests_run": [],
+                "blockers": [],
+                "usage_notes": "",
+                "next_step_recommendation": "continue",
+            }
+        )
+        progress_updates: list[str] = []
+
+        with patch.object(bot, "CODEX_WORKDIR", str(workdir)):
+            bot.run_plan_until_complete(
+                plan.id,
+                max_minutes=1,
+                interval_seconds=1,
+                max_iterations=1,
+                progress_callback=progress_updates.append,
+            )
+            loaded, _ = bot.load_plan_by_id(workdir, plan.id)
+
+        self.assertEqual(loaded.steps[0].status, "done")
+        self.assertIn("automatically reopened this step", progress_updates[0])
 
     def test_run_plan_delegate_adds_note_and_marks_running(self):
         workdir = self.make_workspace()
@@ -485,6 +553,17 @@ class BotCommandTests(unittest.TestCase):
         self.assertIn("[blocked]", output)
         self.assertIn("plan-a", output)
         self.assertIn("plan-b", output)
+        self.assertIn("timeout-only blocked plans", output)
+
+    def test_run_plan_step_update_reopen_suggests_next_plan_run(self):
+        workdir = self.make_workspace()
+        plan, _ = bot.create_stored_plan(workdir, "Improve Discord tracking")
+
+        with patch.object(bot, "CODEX_WORKDIR", str(workdir)):
+            output = bot.run_plan_step_update(plan.id, "step-01", "todo")
+
+        self.assertIn("Step reopened: step-01", output)
+        self.assertIn("!plan-run", output)
 
     def test_usage_snapshot_persistence_and_report(self):
         workdir = self.make_workspace()
@@ -544,6 +623,7 @@ class BotCommandTests(unittest.TestCase):
         self.assertIn("Created stored plan.", created)
         self.assertIn(plan_id, listed)
         self.assertIn("Improve Discord tracking", shown)
+        self.assertIn("Next:", shown)
 
     def test_format_plan_progress_panel_stays_under_discord_limit(self):
         plan = bot.PlanState(
