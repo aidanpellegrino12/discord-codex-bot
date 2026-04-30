@@ -3,8 +3,10 @@ import shutil
 import unittest
 import uuid
 import asyncio
+import discord
+from datetime import datetime
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import bot
 
@@ -38,6 +40,64 @@ class BotCommandTests(unittest.TestCase):
         self.assertIn("--output-last-message", command)
         self.assertIn("result.txt", command)
         self.assertEqual(command[-1], "-")
+
+    def test_codex_execution_state_tracks_steps_and_completion(self):
+        try:
+            bot.start_current_codex_run("Track progress", total_steps=5)
+            bot.update_current_codex_run_step("Parsing task", step_number=1)
+            bot.update_current_codex_run_step("Planning approach", step_number=2)
+            bot.update_current_codex_run_step("Executing commands", step_number=3)
+            snapshot = bot.finish_current_codex_run("success")
+        finally:
+            bot.reset_current_codex_run()
+
+        self.assertEqual(snapshot.status, "success")
+        self.assertEqual(snapshot.task_description, "Track progress")
+        self.assertEqual(snapshot.total_steps, 5)
+        self.assertEqual(snapshot.current_step_number, 3)
+        self.assertEqual(snapshot.current_step_description, "Executing commands")
+        self.assertEqual(snapshot.completed_steps, ["Parsing task", "Planning approach", "Executing commands"])
+
+    def test_extract_codex_progress_messages_from_json_event(self):
+        line = json.dumps(
+            {
+                "type": "response.output_text.delta",
+                "delta": {
+                    "content": [
+                        {"type": "output_text", "text": "PROGRESS: Applying code changes"},
+                    ]
+                },
+            }
+        )
+
+        messages = bot.extract_codex_progress_messages_from_line(line)
+
+        self.assertEqual(messages, ["Applying code changes"])
+
+    def test_format_codex_execution_status_reports_idle(self):
+        bot.reset_current_codex_run()
+
+        status = bot.format_codex_execution_status()
+
+        self.assertEqual(status, "Codex is idle.")
+
+    def test_format_codex_execution_status_reports_running_details(self):
+        snapshot = bot.CodexExecutionState(
+            task_description="Add retry logic",
+            status="running",
+            elapsed_time=12.8,
+            current_step_number=2,
+            total_steps=5,
+            current_step_description="Applying changes",
+        )
+
+        status = bot.format_codex_execution_status(snapshot)
+
+        self.assertIn("🧠 Codex Status", status)
+        self.assertIn("* Status: Running", status)
+        self.assertIn("* Task: Add retry logic", status)
+        self.assertIn("* Elapsed: 12s", status)
+        self.assertIn("* Step: 2/5 - Applying changes", status)
 
     def test_split_for_discord_breaks_long_text(self):
         text = ("line\n" * 800).strip()
@@ -237,19 +297,36 @@ class BotCommandTests(unittest.TestCase):
 
         plan, plan_dir = bot.create_stored_plan(workdir, "Improve Discord tracking")
 
-        self.assertTrue(plan.id.startswith("plan-"))
+        self.assertEqual(plan.id, "P001")
         self.assertEqual(plan.title, "Improve Discord tracking")
+        self.assertEqual(plan.task, "Improve Discord tracking")
         self.assertEqual(len(plan.steps), len(bot.DEFAULT_PLAN_STEP_TITLES))
+        self.assertTrue(plan_dir.name.startswith("P001-"))
+        self.assertIn(plan_dir.name, plan.legacy_ids)
         self.assertTrue((plan_dir / "plan.json").exists())
 
     def test_list_plan_states_returns_newest_first(self):
         workdir = self.make_workspace()
-        older = bot.PlanState(id="plan-old", title="Old", task="old", updated_at="2026-04-25 10:00:00")
-        newer = bot.PlanState(id="plan-new", title="New", task="new", updated_at="2026-04-25 11:00:00")
+        older = bot.PlanState(
+            id="plan-old",
+            title="Old",
+            task="old",
+            created_at="2026-04-25 10:00:00",
+            updated_at="2026-04-25 10:00:00",
+        )
+        newer = bot.PlanState(
+            id="plan-new",
+            title="New",
+            task="new",
+            created_at="2026-04-25 11:00:00",
+            updated_at="2026-04-25 11:00:00",
+        )
         older_dir = bot.create_plan_dir(workdir, older.id)
         newer_dir = bot.create_plan_dir(workdir, newer.id)
         bot.write_plan_state(older_dir, older)
         bot.write_plan_state(newer_dir, newer)
+        older.created_at = "2026-04-25 10:00:00"
+        newer.created_at = "2026-04-25 11:00:00"
         older.updated_at = "2026-04-25 10:00:00"
         newer.updated_at = "2026-04-25 11:00:00"
         bot.write_plan_state(older_dir, older)
@@ -257,20 +334,40 @@ class BotCommandTests(unittest.TestCase):
 
         plans = bot.list_plan_states(workdir)
 
-        self.assertEqual([plan.id for plan in plans], ["plan-new", "plan-old"])
+        self.assertEqual([plan.id for plan in plans], ["P002", "P001"])
 
-    def test_load_plan_by_id_allows_unique_prefix(self):
+    def test_load_plan_by_id_resolves_short_and_legacy_ids(self):
         workdir = self.make_workspace()
-        plan, _ = bot.create_stored_plan(workdir, "Improve Discord tracking")
+        legacy_id = "plan-20260425-120000-improve-discord-tracking"
+        legacy_plan = bot.PlanState(id=legacy_id, title="Improve Discord tracking", task="Improve Discord tracking")
+        legacy_dir = bot.create_plan_dir(workdir, legacy_id)
+        bot.write_plan_state(legacy_dir, legacy_plan)
 
-        loaded, plan_dir = bot.load_plan_by_id(workdir, plan.id[:18])
+        loaded_short, short_dir = bot.load_plan_by_id(workdir, "P001")
+        loaded_legacy, legacy_match_dir = bot.load_plan_by_id(workdir, legacy_id)
+        reloaded = bot.load_plan_state(legacy_dir)
 
-        self.assertEqual(loaded.id, plan.id)
-        self.assertEqual(plan_dir.name, plan.id)
+        self.assertEqual(loaded_short.id, "P001")
+        self.assertEqual(short_dir.name, legacy_id)
+        self.assertEqual(loaded_legacy.id, "P001")
+        self.assertEqual(legacy_match_dir.name, legacy_id)
+        self.assertIn(legacy_id, reloaded.legacy_ids)
 
-    def test_format_plan_list_includes_progress(self):
+    def test_load_plan_by_id_allows_unique_legacy_prefix(self):
+        workdir = self.make_workspace()
+        legacy_id = "plan-20260425-120000-improve-discord-tracking"
+        legacy_plan = bot.PlanState(id=legacy_id, title="Improve Discord tracking", task="Improve Discord tracking")
+        legacy_dir = bot.create_plan_dir(workdir, legacy_id)
+        bot.write_plan_state(legacy_dir, legacy_plan)
+
+        loaded, plan_dir = bot.load_plan_by_id(workdir, "plan-20260425-120000")
+
+        self.assertEqual(loaded.id, "P001")
+        self.assertEqual(plan_dir.name, legacy_id)
+
+    def test_format_plan_list_includes_short_id_and_title(self):
         plan = bot.PlanState(
-            id="plan-1",
+            id="P001",
             title="Tracking",
             task="track",
             steps=[
@@ -282,7 +379,8 @@ class BotCommandTests(unittest.TestCase):
         output = bot.format_plan_list([plan])
 
         self.assertIn("Stored plans", output)
-        self.assertIn("plan-1", output)
+        self.assertIn("P001", output)
+        self.assertIn("Tracking", output)
         self.assertIn("(1/2)", output)
 
     def test_update_stored_plan_step_marks_complete_and_reopen(self):
@@ -298,12 +396,26 @@ class BotCommandTests(unittest.TestCase):
         self.assertIsNone(reopened.steps[0].completed_at)
 
     def test_parse_plan_run_command_uses_defaults(self):
-        plan_id, minutes, interval_seconds, max_iterations = bot.parse_plan_run_command("plan-1")
+        options = bot.parse_plan_run_command("P001")
 
-        self.assertEqual(plan_id, "plan-1")
-        self.assertEqual(minutes, bot.PLAN_RUN_DEFAULT_MINUTES)
-        self.assertEqual(interval_seconds, bot.PLAN_RUN_DEFAULT_INTERVAL_SECONDS)
-        self.assertEqual(max_iterations, bot.PLAN_RUN_MAX_ITERATIONS)
+        self.assertEqual(options.plan_id, "P001")
+        self.assertEqual(options.timeout_seconds, bot.PLAN_RUN_DEFAULT_TIMEOUT_SECONDS)
+        self.assertEqual(options.max_iterations, bot.PLAN_RUN_MAX_ITERATIONS)
+        self.assertEqual(options.retry_limit, bot.PLAN_RUN_DEFAULT_RETRY_LIMIT)
+        self.assertTrue(options.until_complete)
+        self.assertTrue(options.continue_on_timeout)
+
+    def test_parse_plan_run_command_reads_named_options(self):
+        options = bot.parse_plan_run_command(
+            "P001 --until-complete --timeout 300 --max-iterations 10 --continue-on-timeout --retry-limit 4"
+        )
+
+        self.assertEqual(options.plan_id, "P001")
+        self.assertEqual(options.timeout_seconds, 300)
+        self.assertEqual(options.max_iterations, 10)
+        self.assertEqual(options.retry_limit, 4)
+        self.assertTrue(options.until_complete)
+        self.assertTrue(options.continue_on_timeout)
 
     def test_parse_plan_step_result_reads_json(self):
         result = bot.parse_plan_step_result(
@@ -347,14 +459,16 @@ class BotCommandTests(unittest.TestCase):
         with patch.object(bot, "CODEX_WORKDIR", str(workdir)):
             summary = bot.run_plan_until_complete(
                 plan.id,
-                max_minutes=1,
-                interval_seconds=1,
+                timeout_seconds=30,
                 max_iterations=1,
+                until_complete=False,
+                pause_seconds=0,
                 progress_callback=progress_updates.append,
             )
             loaded, _ = bot.load_plan_by_id(workdir, plan.id)
 
         self.assertEqual(loaded.steps[0].status, "done")
+        self.assertEqual(loaded.status, "todo")
         self.assertIn("Plan run finished.", summary)
         self.assertTrue(progress_updates)
         self.assertIn("Plan run progress", progress_updates[0])
@@ -368,12 +482,174 @@ class BotCommandTests(unittest.TestCase):
         mock_run_codex_prompt.return_value = "Codex stopped because usage limit was reached."
 
         with patch.object(bot, "CODEX_WORKDIR", str(workdir)):
-            summary = bot.run_plan_until_complete(plan.id, max_minutes=1, interval_seconds=1, max_iterations=1)
+            summary = bot.run_plan_until_complete(plan.id, timeout_seconds=30, max_iterations=1, pause_seconds=0)
             loaded, _ = bot.load_plan_by_id(workdir, plan.id)
 
         self.assertEqual(loaded.status, "blocked")
         self.assertEqual(loaded.steps[0].status, "blocked")
         self.assertIn("usage limit detected", summary)
+
+    @patch("bot.time.sleep")
+    @patch("bot.get_repo_snapshot")
+    @patch("bot.run_codex_prompt")
+    def test_run_plan_until_complete_retries_timeout_without_stuck_running(
+        self,
+        mock_run_codex_prompt,
+        mock_get_repo_snapshot,
+        _,
+    ):
+        workdir = self.make_workspace()
+        plan, _ = bot.create_stored_plan(workdir, "Improve Discord tracking")
+        mock_get_repo_snapshot.return_value = "snapshot"
+        mock_run_codex_prompt.side_effect = [
+            "Codex timed out after 30 seconds.",
+            json.dumps(
+                {
+                    "step_status": "done",
+                    "work_completed": "finished after retry",
+                    "files_changed": [],
+                    "tests_run": [],
+                    "blockers": [],
+                    "usage_notes": "",
+                    "next_step_recommendation": "",
+                }
+            ),
+        ]
+
+        with patch.object(bot, "CODEX_WORKDIR", str(workdir)):
+            summary = bot.run_plan_until_complete(
+                plan.id,
+                timeout_seconds=30,
+                max_iterations=2,
+                until_complete=False,
+                continue_on_timeout=True,
+                retry_limit=2,
+                pause_seconds=0,
+            )
+            loaded, _ = bot.load_plan_by_id(workdir, plan.id)
+
+        self.assertEqual(loaded.steps[0].status, "done")
+        self.assertNotEqual(loaded.status, "running")
+        self.assertEqual(loaded.steps[0].timeout_count, 1)
+        self.assertIn("finished after retry", loaded.last_codex_result)
+        self.assertIn("completed step-01", summary)
+
+    @patch("bot.time.sleep")
+    @patch("bot.get_repo_snapshot")
+    @patch("bot.run_codex_prompt")
+    def test_run_plan_until_complete_until_complete_advances_multiple_steps(
+        self,
+        mock_run_codex_prompt,
+        mock_get_repo_snapshot,
+        _,
+    ):
+        workdir = self.make_workspace()
+        plan, _ = bot.create_stored_plan(workdir, "Improve Discord tracking")
+        mock_get_repo_snapshot.return_value = "snapshot"
+        mock_run_codex_prompt.side_effect = [
+            json.dumps(
+                {
+                    "step_status": "done",
+                    "work_completed": "step 1 complete",
+                    "files_changed": [],
+                    "tests_run": [],
+                    "blockers": [],
+                    "usage_notes": "",
+                    "next_step_recommendation": "",
+                }
+            ),
+            json.dumps(
+                {
+                    "step_status": "done",
+                    "work_completed": "step 2 complete",
+                    "files_changed": [],
+                    "tests_run": [],
+                    "blockers": [],
+                    "usage_notes": "",
+                    "next_step_recommendation": "",
+                }
+            ),
+        ]
+
+        with patch.object(bot, "CODEX_WORKDIR", str(workdir)):
+            summary = bot.run_plan_until_complete(
+                plan.id,
+                timeout_seconds=30,
+                max_iterations=2,
+                until_complete=True,
+                pause_seconds=0,
+            )
+            loaded, _ = bot.load_plan_by_id(workdir, plan.id)
+
+        self.assertEqual(loaded.steps[0].status, "done")
+        self.assertEqual(loaded.steps[1].status, "done")
+        self.assertEqual(loaded.last_iteration_count, 2)
+        self.assertIn("completed step-02", summary)
+
+    @patch("bot.get_repo_snapshot")
+    @patch("bot.run_codex_prompt")
+    def test_run_plan_until_complete_failed_step_marks_blocked(self, mock_run_codex_prompt, mock_get_repo_snapshot):
+        workdir = self.make_workspace()
+        plan, _ = bot.create_stored_plan(workdir, "Improve Discord tracking")
+        mock_get_repo_snapshot.return_value = "snapshot"
+        mock_run_codex_prompt.return_value = json.dumps(
+            {
+                "step_status": "failed",
+                "work_completed": "tests failed",
+                "files_changed": [],
+                "tests_run": ["just test"],
+                "blockers": [],
+                "usage_notes": "",
+                "next_step_recommendation": "",
+            }
+        )
+
+        with patch.object(bot, "CODEX_WORKDIR", str(workdir)):
+            summary = bot.run_plan_until_complete(plan.id, timeout_seconds=30, max_iterations=1, pause_seconds=0)
+            loaded, _ = bot.load_plan_by_id(workdir, plan.id)
+
+        self.assertEqual(loaded.status, "blocked")
+        self.assertEqual(loaded.steps[0].status, "failed")
+        self.assertIn("failed on step-01", summary)
+
+    @patch("bot.time.sleep")
+    @patch("bot.get_repo_snapshot")
+    @patch("bot.run_codex_prompt")
+    def test_run_plan_until_complete_max_iterations_stops_cleanly(
+        self,
+        mock_run_codex_prompt,
+        mock_get_repo_snapshot,
+        _,
+    ):
+        workdir = self.make_workspace()
+        plan, _ = bot.create_stored_plan(workdir, "Improve Discord tracking")
+        mock_get_repo_snapshot.return_value = "snapshot"
+        mock_run_codex_prompt.return_value = json.dumps(
+            {
+                "step_status": "running",
+                "work_completed": "need another pass",
+                "files_changed": [],
+                "tests_run": [],
+                "blockers": [],
+                "usage_notes": "",
+                "next_step_recommendation": "try again",
+            }
+        )
+
+        with patch.object(bot, "CODEX_WORKDIR", str(workdir)):
+            summary = bot.run_plan_until_complete(
+                plan.id,
+                timeout_seconds=30,
+                max_iterations=2,
+                until_complete=True,
+                pause_seconds=0,
+            )
+            loaded, _ = bot.load_plan_by_id(workdir, plan.id)
+
+        self.assertEqual(loaded.status, "todo")
+        self.assertEqual(loaded.steps[0].status, "todo")
+        self.assertNotEqual(loaded.status, "running")
+        self.assertIn("max iterations reached (2)", summary)
 
     def test_run_plan_delegate_adds_note_and_marks_running(self):
         workdir = self.make_workspace()
@@ -456,12 +732,14 @@ class BotCommandTests(unittest.TestCase):
             shown = bot.run_plan_show(plan_id)
 
         self.assertIn("Created stored plan.", created)
+        self.assertIn("Plan ID: P001", created)
+        self.assertIn("Next: `!plan-run P001`", created)
         self.assertIn(plan_id, listed)
         self.assertIn("Improve Discord tracking", shown)
 
     def test_format_plan_progress_panel_stays_under_discord_limit(self):
         plan = bot.PlanState(
-            id="plan-long",
+            id="P001",
             title="Long plan",
             task="Track many steps",
             steps=[bot.PlanStep(id=f"step-{index}", title="x" * 100) for index in range(50)],
@@ -470,7 +748,7 @@ class BotCommandTests(unittest.TestCase):
         panel = bot.format_plan_progress_panel(plan, limit=300)
 
         self.assertLessEqual(len(panel), 300)
-        self.assertIn("Plan plan-long", panel)
+        self.assertIn("Plan ID: P001", panel)
 
     def test_format_loop_progress_panel_uses_structured_latest_iteration(self):
         state = bot.LoopRunState(task="inspect files", duration_minutes=1.0, interval_seconds=30)
@@ -519,6 +797,13 @@ class BotCommandTests(unittest.TestCase):
         self.assertIn("docs/codex/code_review.md", prompt)
         self.assertIn("inspect files", prompt)
 
+    def test_build_codex_prompt_can_request_progress_logging(self):
+        prompt = bot.build_codex_prompt("inspect files", include_progress_logging=True)
+
+        self.assertIn("Progress logging:", prompt)
+        self.assertIn("PROGRESS:", prompt)
+        self.assertIn("Applying code changes", prompt)
+
     def test_build_codex_guidance_context_lists_workflow_files(self):
         context = bot.build_codex_guidance_context()
 
@@ -550,6 +835,91 @@ class BotCommandTests(unittest.TestCase):
         self.assertIn("Create an implementation plan", mock_run_codex_prompt.call_args.args[0])
         self.assertIn("docs/codex/plan-template.md", mock_run_codex_prompt.call_args.args[0])
         self.assertIn("snapshot", mock_run_codex_prompt.call_args.args[0])
+
+    @patch("bot.run_codex_prompt")
+    def test_run_codex_task_updates_progress_and_marks_success(self, mock_run_codex_prompt):
+        mock_run_codex_prompt.return_value = "Updated bot.py and ran .venv\\Scripts\\python.exe -m unittest -v"
+        progress_updates: list[str] = []
+
+        try:
+            output = bot.run_codex_task("Improve Discord tracking", progress_callback=progress_updates.append)
+            snapshot = bot.get_current_codex_run_snapshot()
+        finally:
+            bot.reset_current_codex_run()
+
+        self.assertEqual(output, mock_run_codex_prompt.return_value)
+        self.assertEqual(snapshot.status, "success")
+        self.assertEqual(snapshot.current_step_number, 5)
+        self.assertIn("Parsing task", snapshot.completed_steps)
+        self.assertIn("Planning approach", snapshot.completed_steps)
+        self.assertIn("Executing commands", snapshot.completed_steps)
+        self.assertIn("Applying code changes", snapshot.completed_steps)
+        self.assertIn("Running tests", snapshot.completed_steps)
+        self.assertEqual(progress_updates[0], "⚙️ Step 1: Parsing task")
+        self.assertIn("⚙️ Step 5: Running tests", progress_updates)
+
+    def test_run_codex_task_with_updates_relays_messages_and_resets_state(self):
+        class Channel:
+            def __init__(self):
+                self.messages = []
+
+            async def send(self, message):
+                self.messages.append(message)
+
+        def fake_run_codex_task(user_prompt, timeout_seconds=None, progress_callback=None):
+            bot.start_current_codex_run(user_prompt, total_steps=5)
+            if progress_callback:
+                progress_callback("⚙️ Step 1: Parsing task")
+                progress_callback("⚙️ Step 2: Planning approach")
+            bot.finish_current_codex_run("success")
+            return "done"
+
+        channel = Channel()
+
+        with patch("bot.run_codex_task", side_effect=fake_run_codex_task):
+            output = asyncio.run(bot.run_codex_task_with_updates(channel, "Improve Discord tracking"))
+
+        snapshot = bot.get_current_codex_run_snapshot()
+        self.assertEqual(output, "done")
+        self.assertEqual(channel.messages, ["⚙️ Step 1: Parsing task", "⚙️ Step 2: Planning approach"])
+        self.assertEqual(snapshot.status, "idle")
+
+    def test_codex_status_command_reports_live_execution_state(self):
+        class Channel:
+            def __init__(self):
+                self.name = "ai-chat"
+                self.messages = []
+
+            async def send(self, message):
+                self.messages.append(message)
+
+        class Message:
+            def __init__(self, channel):
+                self.author = object()
+                self.channel = channel
+                self.content = "!codex-status"
+                self.mentions = []
+
+        channel = Channel()
+        message = Message(channel)
+        client = bot.create_client()
+        client._connection.user = object()
+
+        snapshot = bot.CodexExecutionState(
+            task_description="Add retry logic",
+            status="running",
+            elapsed_time=12.0,
+            current_step_number=2,
+            total_steps=5,
+            current_step_description="Applying changes",
+        )
+
+        with patch("bot.get_current_codex_run_snapshot", return_value=snapshot):
+            asyncio.run(client.on_message(message))
+
+        self.assertEqual(len(channel.messages), 1)
+        self.assertIn("🧠 Codex Status", channel.messages[0])
+        self.assertIn("* Step: 2/5 - Applying changes", channel.messages[0])
 
     def test_summarize_iteration_for_discord_is_compact(self):
         summary = bot.summarize_iteration_for_discord(
@@ -827,6 +1197,283 @@ class BotCommandTests(unittest.TestCase):
         self.assertEqual(result["removed_test_workspaces"], 2)
         self.assertEqual(result["failed_test_workspaces"], 0)
         self.assertEqual(mock_remove_directory.call_count, 2)
+
+    def test_iter_workspace_cleanup_targets_uses_registered_roots_and_dedupes_matches(self):
+        workdir = self.make_workspace()
+        legacy_dir = workdir / "test-workdir-legacy"
+        legacy_dir.mkdir()
+        managed_root = bot.ensure_test_workspace_dir(workdir)
+        managed_case = managed_root / "test-workdir-case"
+        managed_case.mkdir()
+
+        targets = bot.iter_workspace_cleanup_targets(workdir)
+
+        self.assertEqual(targets.count(managed_case), 1)
+        self.assertIn(legacy_dir, targets)
+        self.assertIn(managed_case, targets)
+
+    def test_run_workspace_cleanup_reports_configured_targets(self):
+        workdir = self.make_workspace()
+
+        result = bot.run_workspace_cleanup(workdir=workdir)
+
+        self.assertIn("Workspace cleanup completed.", result)
+        self.assertIn(f"Workspace: {workdir}", result)
+        self.assertIn("Configured transient targets: **/test-workdir*, .test-workspaces/*", result)
+
+    def test_get_ollama_tags_url_reuses_chat_base(self):
+        with patch.object(bot, "OLLAMA_URL", "http://localhost:11434/api/chat"):
+            self.assertEqual(bot.get_ollama_tags_url(), "http://localhost:11434/api/tags")
+
+    @patch("bot.requests.get")
+    def test_check_ollama_health_reports_healthy_when_model_exists(self, mock_get):
+        response = Mock()
+        response.json.return_value = {"models": [{"name": bot.OLLAMA_MODEL}]}
+        response.raise_for_status.return_value = None
+        mock_get.return_value = response
+
+        result = bot.check_ollama_health()
+
+        self.assertEqual(result["status"], "healthy")
+        self.assertIn(bot.OLLAMA_MODEL, result["summary"])
+
+    @patch("bot.requests.get")
+    def test_check_ollama_health_reports_degraded_when_model_missing(self, mock_get):
+        response = Mock()
+        response.json.return_value = {"models": [{"name": "other-model"}]}
+        response.raise_for_status.return_value = None
+        mock_get.return_value = response
+
+        result = bot.check_ollama_health()
+
+        self.assertEqual(result["status"], "degraded")
+        self.assertIn("not installed", result["summary"])
+
+    @patch("bot.requests.get")
+    def test_check_ollama_health_reports_unavailable_on_request_error(self, mock_get):
+        mock_get.side_effect = bot.requests.RequestException("connection refused")
+
+        result = bot.check_ollama_health()
+
+        self.assertEqual(result["status"], "unavailable")
+        self.assertIn("connection refused", result["summary"])
+
+    def test_bot_runtime_state_round_trips_and_staleness_is_detected(self):
+        workdir = self.make_workspace()
+        state = bot.BotRuntimeState(
+            pid=123,
+            started_at="2026-04-28 16:00:00",
+            last_heartbeat_at="2026-04-28 16:00:10",
+            discord_ready=True,
+            discord_latency_ms=55,
+        )
+
+        bot.write_bot_runtime_state(workdir, state)
+        loaded = bot.load_bot_runtime_state(workdir)
+
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded.pid, 123)
+        self.assertFalse(
+            bot.is_bot_runtime_state_stale(
+                loaded,
+                stale_after_seconds=30,
+                now=datetime(2026, 4, 28, 16, 0, 20),
+            )
+        )
+        self.assertTrue(
+            bot.is_bot_runtime_state_stale(
+                loaded,
+                stale_after_seconds=5,
+                now=datetime(2026, 4, 28, 16, 0, 20),
+            )
+        )
+
+    @patch("bot.shutil.which")
+    @patch("bot.requests.get")
+    def test_format_bot_health_report_includes_service_summaries(self, mock_get, mock_which):
+        response = Mock()
+        response.json.return_value = {"models": [{"name": bot.OLLAMA_MODEL}]}
+        response.raise_for_status.return_value = None
+        mock_get.return_value = response
+        mock_which.side_effect = [r"C:\codex.cmd"]
+
+        class FakeClient:
+            latency = 0.05
+            bot_started_at = "2026-04-28 16:00:00"
+            bot_last_disconnect_at = None
+
+            def is_ready(self):
+                return True
+
+        workdir = self.make_workspace()
+        with patch.object(bot, "CODEX_ENABLED", True), patch.object(bot, "CODEX_WORKDIR", str(workdir)):
+            report = bot.format_bot_health_report(FakeClient(), workdir=workdir)
+
+        self.assertIn("Bot health: healthy", report)
+        self.assertIn("Ollama: healthy", report)
+        self.assertIn("Codex: healthy", report)
+        self.assertTrue((workdir / bot.BOT_RUNTIME_DIRNAME / bot.BOT_RUNTIME_STATUS_FILE).exists())
+
+    def test_run_bot_start_reports_requirements_when_unconfigured(self):
+        with patch.object(bot, "BOT_START_COMMAND", ""), patch.object(bot, "BOT_CONTROL_USER_IDS", ""):
+            result = bot.run_bot_start("123", workdir=self.make_workspace())
+
+        self.assertIn("Remote start is not configured yet.", result)
+        self.assertIn("BOT_START_COMMAND", result)
+
+    def test_run_bot_start_rejects_unauthorized_user(self):
+        with patch.object(bot, "BOT_START_COMMAND", ".venv\\Scripts\\python.exe bot.py"), patch.object(
+            bot, "BOT_CONTROL_USER_IDS", "42"
+        ):
+            result = bot.run_bot_start("123", workdir=self.make_workspace())
+
+        self.assertEqual(result, "Remote start is restricted to BOT_CONTROL_USER_IDS.")
+
+    @patch("bot.start_detached_process")
+    def test_run_bot_start_skips_duplicate_when_heartbeat_is_fresh(self, mock_start):
+        workdir = self.make_workspace()
+        state = bot.BotRuntimeState(
+            pid=999,
+            started_at="2026-04-28 16:00:00",
+            last_heartbeat_at=bot.current_timestamp(),
+            discord_ready=True,
+        )
+        bot.write_bot_runtime_state(workdir, state)
+
+        with patch.object(bot, "BOT_START_COMMAND", ".venv\\Scripts\\python.exe bot.py"), patch.object(
+            bot, "BOT_CONTROL_USER_IDS", "123"
+        ):
+            result = bot.run_bot_start("123", workdir=workdir)
+
+        self.assertIn("heartbeat is already fresh", result)
+        mock_start.assert_not_called()
+
+    @patch("bot.find_newest_log_files")
+    @patch("bot.time.sleep")
+    @patch("bot.start_detached_process")
+    def test_run_bot_start_dispatches_when_heartbeat_is_stale_but_unconfirmed(
+        self,
+        mock_start,
+        mock_sleep,
+        mock_find_newest_log_files,
+    ):
+        mock_start.return_value = 4321
+        mock_find_newest_log_files.return_value = [Path("logs/main-bot-latest.stderr.log")]
+        workdir = self.make_workspace()
+        state = bot.BotRuntimeState(
+            pid=999,
+            started_at="2026-04-28 16:00:00",
+            last_heartbeat_at="2026-04-28 15:00:00",
+            discord_ready=True,
+        )
+        bot.write_bot_runtime_state(workdir, state)
+
+        with patch.object(bot, "BOT_START_COMMAND", ".venv\\Scripts\\python.exe bot.py"), patch.object(
+            bot, "BOT_CONTROL_USER_IDS", "123"
+        ):
+            result = bot.run_bot_start("123", workdir=workdir)
+
+        self.assertIn("Remote start command dispatched", result)
+        self.assertIn("PID 4321", result)
+        self.assertIn("Startup not confirmed", result)
+        self.assertIn(str(bot.get_bot_runtime_status_path(workdir)), result)
+        self.assertIn("Newest log files:", result)
+        self.assertIn("logs\\main-bot-latest.stderr.log".replace("\\", "/"), result.replace("\\", "/"))
+        self.assertIn("Troubleshooting:", result)
+        mock_start.assert_called_once()
+        self.assertEqual([call.args[0] for call in mock_sleep.call_args_list], [5, 5, 5, 5, 5, 5])
+
+    @patch("bot.time.sleep")
+    @patch("bot.start_detached_process")
+    @patch("bot.load_bot_runtime_state")
+    def test_run_bot_start_reports_success_when_heartbeat_becomes_fresh(self, mock_load_state, mock_start, mock_sleep):
+        mock_start.return_value = 4321
+        stale_state = bot.BotRuntimeState(
+            pid=999,
+            started_at="2026-04-28 16:00:00",
+            last_heartbeat_at="2026-04-28 15:00:00",
+            discord_ready=True,
+        )
+        fresh_state = bot.BotRuntimeState(
+            pid=4321,
+            started_at="2026-04-28 16:10:00",
+            last_heartbeat_at=bot.current_timestamp(),
+            discord_ready=True,
+        )
+        mock_load_state.side_effect = [stale_state, fresh_state]
+
+        with patch.object(bot, "BOT_START_COMMAND", ".venv\\Scripts\\python.exe bot.py"), patch.object(
+            bot, "BOT_CONTROL_USER_IDS", "123"
+        ):
+            result = bot.run_bot_start("123", workdir=self.make_workspace())
+
+        self.assertIn("Remote start command dispatched", result)
+        self.assertIn("Startup confirmed", result)
+        self.assertIn("Current heartbeat age:", result)
+        self.assertIn("Likely log location:", result)
+        mock_start.assert_called_once()
+        mock_sleep.assert_not_called()
+
+    @patch("bot.time.sleep")
+    @patch("bot.load_bot_runtime_state")
+    def test_wait_for_fresh_bot_heartbeat_polls_until_timeout(self, mock_load_bot_runtime_state, mock_sleep):
+        stale_state = bot.BotRuntimeState(
+            pid=999,
+            started_at="2026-04-28 16:00:00",
+            last_heartbeat_at="2026-04-28 15:00:00",
+            discord_ready=True,
+        )
+        mock_load_bot_runtime_state.return_value = stale_state
+
+        state, is_fresh = bot.wait_for_fresh_bot_heartbeat(self.make_workspace(), timeout_seconds=30, poll_interval_seconds=5)
+
+        self.assertFalse(is_fresh)
+        self.assertEqual(state, stale_state)
+        self.assertEqual(mock_load_bot_runtime_state.call_count, 7)
+        self.assertEqual([call.args[0] for call in mock_sleep.call_args_list], [5, 5, 5, 5, 5, 5])
+
+    def test_is_temporary_startup_error_recognizes_common_transient_failures(self):
+        self.assertTrue(bot.is_temporary_startup_error(TimeoutError("timed out")))
+        self.assertTrue(bot.is_temporary_startup_error(ConnectionResetError("reset")))
+        self.assertTrue(bot.is_temporary_startup_error(OSError("network unreachable")))
+        self.assertFalse(bot.is_temporary_startup_error(ValueError("bad config")))
+
+    @patch("bot.time.sleep")
+    def test_run_client_with_startup_retries_retries_then_succeeds(self, mock_sleep):
+        client = Mock()
+        client.run.side_effect = [
+            TimeoutError("timed out"),
+            discord.errors.DiscordServerError(Mock(), "503 Service Unavailable"),
+            None,
+        ]
+
+        bot.run_client_with_startup_retries(client, "token")
+
+        self.assertEqual(client.run.call_count, 3)
+        self.assertEqual(mock_sleep.call_count, 2)
+        self.assertEqual([call.args[0] for call in mock_sleep.call_args_list], [5, 10])
+
+    @patch("bot.time.sleep")
+    def test_run_client_with_startup_retries_raises_clear_error_after_max_attempts(self, mock_sleep):
+        client = Mock()
+        client.run.side_effect = TimeoutError("timed out")
+
+        with self.assertRaisesRegex(RuntimeError, "failed after 6 attempts"):
+            bot.run_client_with_startup_retries(client, "token")
+
+        self.assertEqual(client.run.call_count, 6)
+        self.assertEqual([call.args[0] for call in mock_sleep.call_args_list], [5, 10, 20, 30, 60])
+
+    @patch("bot.time.sleep")
+    def test_run_client_with_startup_retries_does_not_retry_non_temporary_errors(self, mock_sleep):
+        client = Mock()
+        client.run.side_effect = ValueError("bad token")
+
+        with self.assertRaisesRegex(ValueError, "bad token"):
+            bot.run_client_with_startup_retries(client, "token")
+
+        client.run.assert_called_once_with("token")
+        mock_sleep.assert_not_called()
 
 
 if __name__ == "__main__":

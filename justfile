@@ -11,6 +11,9 @@ test:
 run:
     .venv\Scripts\python.exe bot.py
 
+run-controller:
+    .venv\Scripts\python.exe controller_bot.py
+
 codex-plan task:
     codex exec "Create a scoped implementation plan for: {{task}}. Use docs/codex/plan-template.md and do not edit files."
 

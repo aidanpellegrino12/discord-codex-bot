@@ -28,6 +28,10 @@ Its first job is to answer basic project questions, help plan tasks, and support
 
 ## Command Behavior
 - `!ask` or direct mentions should answer with the local Ollama model using only provided context.
+- `!health` and `!status` should report whether the bot is running, whether Ollama is reachable, and whether Codex is configured correctly.
+- `!bot-start` should be treated as a guarded management command and must respect the configured authorization checks.
+- `!cleanup` should clean transient workspace folders and retained Codex artifacts that are registered in the cleanup target registry.
+- `!bot-cleanup` should be treated as a guarded management command and clean the managed bot workspace using the same cleanup target registry as `!cleanup`.
 - `!codex` may inspect or modify files in the configured local work directory.
 - `!codex-loop` may run repeated local Codex inspections for a fixed amount of time and return a final report.
 - `!plan-create`, `!plan-list`, `!plan-show`, `!plan-status`, `!plan-run`, `!plan-board`, `!delegate`, and `!usage` support tracked Codex work.

@@ -11,7 +11,8 @@ Key commands:
 - `just test` runs the Python unit tests.
 - `just codex-review` asks Codex to review the current diff.
 - `just codex-plan "task"` asks Codex for a scoped implementation plan.
-- Discord tracking commands include `!plan-create`, `!plan-list`, `!plan-show`, `!plan-run`, `!plan-board`, `!delegate`, and `!usage`.
+- Discord tracking commands include `!cleanup`, `!plan-create`, `!plan-list`, `!plan-show`, `!plan-run`, `!plan-board`, `!delegate`, and `!usage`.
+- Controller commands include `!bot-status`, `!bot-start`, `!bot-restart`, `!bot-stop`, and `!bot-cleanup`.
 
 If `just` is unavailable, run tests directly:
 
@@ -35,6 +36,7 @@ If `just` is unavailable, run tests directly:
 - Do not reveal secrets, tokens, or `.env` contents.
 - Preserve existing user changes. Do not reset, checkout, or delete work unless explicitly asked.
 - Use the local virtual environment for Python commands: `.venv\Scripts\python.exe`.
+- When new features create transient directories or iterative temp workspaces, update the cleanup target registry in `bot.py` so `!cleanup` and `!bot-cleanup` keep removing them.
 
 ## Review Instructions
 

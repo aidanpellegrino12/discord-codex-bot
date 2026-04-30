@@ -1,0 +1,10 @@
+{
+  "pid": 9452,
+  "started_at": "2026-04-29 20:13:52",
+  "last_heartbeat_at": "2026-04-29 20:47:25",
+  "discord_ready": true,
+  "discord_latency_ms": 32,
+  "last_disconnect_at": null,
+  "last_health_status": "unknown",
+  "last_health_summary": ""
+}

@@ -1,0 +1,2 @@
+[2026-04-28 19:32:10] [INFO    ] discord.client: logging in using static token
+[2026-04-28 19:32:11] [INFO    ] discord.gateway: Shard ID None has connected to Gateway (Session ID: d31eb01f3c63e097e6856485665636d2).
