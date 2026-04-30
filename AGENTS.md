@@ -11,7 +11,10 @@ Key commands:
 - `just test` runs the Python unit tests.
 - `just codex-review` asks Codex to review the current diff.
 - `just codex-plan "task"` asks Codex for a scoped implementation plan.
-- Discord tracking commands include `!cleanup`, `!plan-create`, `!plan-list`, `!plan-show`, `!plan-run`, `!plan-board`, `!delegate`, and `!usage`.
+- Discord help and question commands include `!help`, `!command-help`, and `!ask`.
+- Discord planning commands include `!plan`, `!plan-create`, `!plan-list`, `!plan-show`, `!plan-status`, `!plan-run`, `!plan-board`, `!plan-complete`, `!plan-reopen`, `!plan-cancel`, and `!delegate`.
+- Codex execution commands include `!codex`, `!codex-status`, and `!codex-loop`.
+- Support commands include `!health`, `!status`, `!cleanup`, and `!usage`.
 - Controller commands include `!bot-status`, `!bot-start`, `!bot-restart`, `!bot-stop`, and `!bot-cleanup`.
 
 If `just` is unavailable, run tests directly:
@@ -25,6 +28,7 @@ If `just` is unavailable, run tests directly:
 - [bot.py](bot.py) contains the Discord client, Ollama calls, Codex command construction, loop state model, and workspace cleanup.
 - [test_bot.py](test_bot.py) contains the unit tests for command parsing, prompt building, loop state, and workspace helpers.
 - [project_instructions.md](project_instructions.md) is the system prompt for normal `!ask`/mention responses.
+- [docs/bot-command-reference.md](docs/bot-command-reference.md) summarizes the current Discord commands and expected usage.
 - [docs/codex/task-brief-template.md](docs/codex/task-brief-template.md) is the preferred shape for new implementation requests.
 - [docs/codex/code_review.md](docs/codex/code_review.md) is the checklist for reviewing changes before committing.
 

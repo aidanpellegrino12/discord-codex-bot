@@ -497,6 +497,30 @@ class PlanRunOptions:
     pause_seconds: int = PLAN_RUN_DEFAULT_PAUSE_SECONDS
     max_minutes: Optional[float] = None
 
+    def mode_label(self) -> str:
+        return "until-complete" if self.until_complete else "single-step"
+
+
+@dataclass(frozen=True)
+class CommandHelpEntry:
+    name: str
+    description: str
+    required_args: list[str] = field(default_factory=list)
+    optional_flags: list[str] = field(default_factory=list)
+    examples: list[str] = field(default_factory=list)
+    common_failures: list[str] = field(default_factory=list)
+    related_commands: list[str] = field(default_factory=list)
+    aliases: list[str] = field(default_factory=list)
+    group: str = "general"
+
+
+@dataclass(frozen=True)
+class CommandHelpGroup:
+    key: str
+    title: str
+    description: str
+    commands: list[str] = field(default_factory=list)
+
 
 @dataclass
 class BotRuntimeState:
@@ -783,6 +807,514 @@ def summarize_plan_result(text: str, limit: int = 300) -> str:
     if len(compact) <= limit:
         return compact
     return compact[: limit - 3].rstrip() + "..."
+
+
+def summarize_display_list(values: list[str], limit: int = 3) -> str:
+    if not values:
+        return "None"
+    trimmed = values[:limit]
+    suffix = f" (+{len(values) - limit} more)" if len(values) > limit else ""
+    return ", ".join(trimmed) + suffix
+
+
+def normalize_command_name(value: str) -> str:
+    cleaned = value.strip().strip("`").lower()
+    while cleaned.startswith("!"):
+        cleaned = cleaned[1:]
+    return cleaned
+
+
+def format_help_list(items: list[str]) -> str:
+    return "\n".join(f"- {item}" for item in items) if items else "- None"
+
+
+def build_command_help_groups() -> dict[str, CommandHelpGroup]:
+    return {
+        "help": CommandHelpGroup(
+            key="help",
+            title="Help and Q&A",
+            description="Discover commands and answer command questions locally before falling back to Ollama.",
+            commands=["help", "command-help", "ask"],
+        ),
+        "planning": CommandHelpGroup(
+            key="planning",
+            title="Planning and tracked work",
+            description="Create, inspect, run, and manage stored Codex plans.",
+            commands=[
+                "plan",
+                "plan-create",
+                "plan-list",
+                "plan-show",
+                "plan-status",
+                "plan-run",
+                "plan-board",
+                "delegate",
+                "plan-complete",
+                "plan-reopen",
+                "plan-cancel",
+            ],
+        ),
+        "codex": CommandHelpGroup(
+            key="codex",
+            title="Codex execution",
+            description="Run Codex once, run it in a timed loop, or inspect live Codex status.",
+            commands=["codex", "codex-status", "codex-loop"],
+        ),
+        "operations": CommandHelpGroup(
+            key="operations",
+            title="Operations and diagnostics",
+            description="Check health, inspect usage, clean workspaces, and manage bot startup helpers.",
+            commands=["health", "status", "usage", "cleanup", "bot-start"],
+        ),
+    }
+
+
+def build_command_help_registry() -> dict[str, CommandHelpEntry]:
+    return {
+        "help": CommandHelpEntry(
+            name="help",
+            description="Show command groups or detailed help for a specific command.",
+            required_args=[],
+            optional_flags=["<command-name>: show help for one command, for example `plan-run` or `!plan-run`."],
+            examples=["!help", "!help plan-run", "!help !codex"],
+            common_failures=["Unknown command topic: use `!help` first to see the available command groups."],
+            related_commands=["!command-help", "!ask"],
+            aliases=[],
+            group="help",
+        ),
+        "command-help": CommandHelpEntry(
+            name="command-help",
+            description="Alias for `!help` when you want detailed command usage.",
+            required_args=[],
+            optional_flags=["<command-name>: show help for one command."],
+            examples=["!command-help plan-run", "!command-help codex"],
+            common_failures=["Unknown command topic: use `!help` first to see the available command groups."],
+            related_commands=["!help", "!ask"],
+            aliases=[],
+            group="help",
+        ),
+        "ask": CommandHelpEntry(
+            name="ask",
+            description="Ask the local Ollama assistant a project question. Command questions are answered from the local registry first.",
+            required_args=["<question>"],
+            optional_flags=[],
+            examples=[
+                "!ask where is the plan state stored?",
+                "!ask what are the arguments used in !plan-run",
+            ],
+            common_failures=[
+                "Empty question: send text after `!ask`.",
+                "Missing context for non-command questions: the project prompt limits answers to provided context.",
+            ],
+            related_commands=["!help", "!command-help", "!codex"],
+            aliases=[],
+            group="help",
+        ),
+        "plan": CommandHelpEntry(
+            name="plan",
+            description="Ask Codex to draft an implementation plan without editing files.",
+            required_args=["<task>"],
+            optional_flags=[],
+            examples=["!plan add plan aliases for old IDs", "!plan investigate why plan runs time out"],
+            common_failures=[
+                "Empty task: send a task after `!plan`.",
+                "Codex configuration issues: check `!health` if Codex is unavailable.",
+            ],
+            related_commands=["!plan-create", "!plan-run", "!codex"],
+            aliases=[],
+            group="planning",
+        ),
+        "plan-create": CommandHelpEntry(
+            name="plan-create",
+            description="Create a stored tracked plan under `.codex-plans/` with default steps and metadata.",
+            required_args=["<task>"],
+            optional_flags=[],
+            examples=[
+                "!plan-create improve the stored plan naming system",
+                "!plan-create add a robust help command registry",
+            ],
+            common_failures=[
+                "Empty task: send a task after `!plan-create`.",
+                "Plan workspace issues: verify `CODEX_WORKDIR` and filesystem access with `!health`.",
+            ],
+            related_commands=["!plan-list", "!plan-show", "!plan-run"],
+            aliases=[],
+            group="planning",
+        ),
+        "plan-list": CommandHelpEntry(
+            name="plan-list",
+            description="List stored tracked plans with short IDs, status, progress, and titles.",
+            required_args=[],
+            optional_flags=[],
+            examples=["!plan-list"],
+            common_failures=["No plans yet: create one first with `!plan-create <task>`."],
+            related_commands=["!plan-show", "!plan-board", "!plan-create"],
+            aliases=[],
+            group="planning",
+        ),
+        "plan-show": CommandHelpEntry(
+            name="plan-show",
+            description="Show the detailed state for one stored plan, including progress, notes, and artifact path.",
+            required_args=["<plan-id>"],
+            optional_flags=[],
+            examples=["!plan-show P001", "!plan-show plan-20260429-201759-add-a-help-function-feature-that-can-be-"],
+            common_failures=[
+                "Missing plan ID: send a plan ID after `!plan-show`.",
+                "Plan not found or ambiguous: use `!plan-list` to confirm the short ID.",
+            ],
+            related_commands=["!plan-status", "!plan-list", "!plan-run"],
+            aliases=[],
+            group="planning",
+        ),
+        "plan-status": CommandHelpEntry(
+            name="plan-status",
+            description="Alias for `!plan-show` when you want the current tracked status for one plan.",
+            required_args=["<plan-id>"],
+            optional_flags=[],
+            examples=["!plan-status P001"],
+            common_failures=[
+                "Missing plan ID: send a plan ID after `!plan-status`.",
+                "Plan not found or ambiguous: use `!plan-list` to confirm the short ID.",
+            ],
+            related_commands=["!plan-show", "!plan-run", "!plan-board"],
+            aliases=[],
+            group="planning",
+        ),
+        "plan-run": CommandHelpEntry(
+            name="plan-run",
+            description="Run one stored plan step or continue through multiple steps with Codex, retries, and saved artifacts.",
+            required_args=["<plan-id>"],
+            optional_flags=[
+                f"--timeout <seconds>: per-step Codex timeout. Default `{PLAN_RUN_DEFAULT_TIMEOUT_SECONDS}`.",
+                f"--max-iterations <number>: stop after this many Codex calls. Default `{PLAN_RUN_MAX_ITERATIONS}`.",
+                "--until-complete: keep going until the plan finishes, blocks, cancels, or hits limits.",
+                "--single-step: stop after the current successful step or checkpoint.",
+                "--continue-on-timeout: retry timed out steps until the retry limit is reached.",
+                "--stop-on-timeout: stop after the first timeout instead of retrying.",
+                f"--retry-limit <number>: allowed timeout retries before blocking. Default `{PLAN_RUN_DEFAULT_RETRY_LIMIT}`.",
+                f"--pause <seconds>: pause between Codex calls. Default `{PLAN_RUN_DEFAULT_PAUSE_SECONDS}`.",
+                "--minutes <number>: optional total run window in minutes.",
+                "--resume: shorthand for resuming a tracked run with until-complete timeout retries.",
+            ],
+            examples=[
+                "!plan-run P001 --until-complete --timeout 300 --max-iterations 10",
+                "!plan-run P001 --single-step --timeout 120",
+                "!plan-run P001 --resume",
+            ],
+            common_failures=[
+                "Missing plan ID: send a plan ID after `!plan-run`.",
+                "Unknown option: check the optional flags listed here.",
+                "Plan not found or ambiguous: use `!plan-list` to confirm the short ID.",
+                "Codex timeouts or failures: inspect the run artifacts path in the final summary and rerun with `--resume` or a higher `--timeout`.",
+            ],
+            related_commands=["!plan-show", "!plan-status", "!plan-create", "!delegate", "!codex-status"],
+            aliases=[],
+            group="planning",
+        ),
+        "plan-board": CommandHelpEntry(
+            name="plan-board",
+            description="Show the stored plan board grouped by plan status.",
+            required_args=[],
+            optional_flags=[],
+            examples=["!plan-board", "!inbox"],
+            common_failures=["No plans yet: create one first with `!plan-create <task>`."],
+            related_commands=["!plan-list", "!plan-show", "!plan-run"],
+            aliases=["inbox"],
+            group="planning",
+        ),
+        "delegate": CommandHelpEntry(
+            name="delegate",
+            description="Add a delegated instruction to one stored plan step and mark the step running if it was still todo.",
+            required_args=["<plan-id>", "<step-id>", "<instruction>"],
+            optional_flags=[],
+            examples=["!delegate P001 step-02 Focus on adding tests first"],
+            common_failures=[
+                "Wrong argument count: use `!delegate <plan-id> <step-id> <instruction>`.",
+                "Step not found: inspect the plan with `!plan-show <plan-id>` first.",
+            ],
+            related_commands=["!plan-show", "!plan-run", "!plan-complete"],
+            aliases=[],
+            group="planning",
+        ),
+        "plan-complete": CommandHelpEntry(
+            name="plan-complete",
+            description="Mark one stored plan step done without running Codex.",
+            required_args=["<plan-id>", "<step-id>"],
+            optional_flags=[],
+            examples=["!plan-complete P001 step-03"],
+            common_failures=[
+                "Wrong argument count: use `!plan-complete <plan-id> <step-id>`.",
+                "Step not found: inspect the plan with `!plan-show <plan-id>` first.",
+            ],
+            related_commands=["!plan-reopen", "!plan-show", "!delegate"],
+            aliases=[],
+            group="planning",
+        ),
+        "plan-reopen": CommandHelpEntry(
+            name="plan-reopen",
+            description="Reopen one stored plan step by setting it back to todo.",
+            required_args=["<plan-id>", "<step-id>"],
+            optional_flags=[],
+            examples=["!plan-reopen P001 step-03"],
+            common_failures=[
+                "Wrong argument count: use `!plan-reopen <plan-id> <step-id>`.",
+                "Step not found: inspect the plan with `!plan-show <plan-id>` first.",
+            ],
+            related_commands=["!plan-complete", "!plan-show", "!plan-run"],
+            aliases=[],
+            group="planning",
+        ),
+        "plan-cancel": CommandHelpEntry(
+            name="plan-cancel",
+            description="Cancel a stored plan so future runs stop cleanly.",
+            required_args=["<plan-id>"],
+            optional_flags=[],
+            examples=["!plan-cancel P001"],
+            common_failures=[
+                "Missing plan ID: use `!plan-cancel <plan-id>`.",
+                "Plan not found or ambiguous: use `!plan-list` to confirm the short ID.",
+            ],
+            related_commands=["!plan-status", "!plan-run", "!plan-show"],
+            aliases=[],
+            group="planning",
+        ),
+        "usage": CommandHelpEntry(
+            name="usage",
+            description="Show saved local Codex usage snapshots and estimated token counts.",
+            required_args=[],
+            optional_flags=[],
+            examples=["!usage"],
+            common_failures=["No local snapshots yet: run `!codex`, `!codex-loop`, or `!plan-run` first."],
+            related_commands=["!codex", "!codex-loop", "!plan-run"],
+            aliases=[],
+            group="operations",
+        ),
+        "cleanup": CommandHelpEntry(
+            name="cleanup",
+            description="Remove transient workspace artifacts such as test workspaces and retained Codex artifacts.",
+            required_args=[],
+            optional_flags=[],
+            examples=["!cleanup"],
+            common_failures=["Filesystem cleanup errors: inspect the reported target path and permissions."],
+            related_commands=["!usage", "!health"],
+            aliases=[],
+            group="operations",
+        ),
+        "health": CommandHelpEntry(
+            name="health",
+            description="Check Discord bot health, Ollama availability, Codex readiness, and runtime status.",
+            required_args=[],
+            optional_flags=[],
+            examples=["!health", "!status"],
+            common_failures=["Service configuration problems: inspect the returned health summary for the failing dependency."],
+            related_commands=["!status", "!codex-status", "!usage"],
+            aliases=["status"],
+            group="operations",
+        ),
+        "bot-start": CommandHelpEntry(
+            name="bot-start",
+            description="Trigger the guarded remote start helper for the managed bot process.",
+            required_args=[],
+            optional_flags=[],
+            examples=["!bot-start"],
+            common_failures=[
+                "Remote start not configured: set `BOT_START_COMMAND` and `BOT_CONTROL_USER_IDS`.",
+                "Unauthorized user: only configured control user IDs may run this command.",
+            ],
+            related_commands=["!health", "!status"],
+            aliases=[],
+            group="operations",
+        ),
+        "codex": CommandHelpEntry(
+            name="codex",
+            description="Run Codex once against the configured workspace for an implementation task.",
+            required_args=["<task>"],
+            optional_flags=[],
+            examples=["!codex add tests for plan retry handling"],
+            common_failures=[
+                "Empty task: send a task after `!codex`.",
+                "Codex configuration issues: check `!health` if Codex is unavailable.",
+            ],
+            related_commands=["!codex-status", "!codex-loop", "!plan"],
+            aliases=[],
+            group="codex",
+        ),
+        "codex-status": CommandHelpEntry(
+            name="codex-status",
+            description="Show the live in-memory Codex execution status for the current single-run task.",
+            required_args=[],
+            optional_flags=[],
+            examples=["!codex-status"],
+            common_failures=["Codex is idle: start a Codex task first with `!codex`."],
+            related_commands=["!codex", "!codex-loop", "!plan-run"],
+            aliases=[],
+            group="codex",
+        ),
+        "codex-loop": CommandHelpEntry(
+            name="codex-loop",
+            description="Run Codex in a timed loop with repeated iterations and a synthesized final report.",
+            required_args=["<minutes>", "[interval-seconds]", "<task>"],
+            optional_flags=[],
+            examples=[
+                "!codex-loop 5 inspect the current bot command flow",
+                "!codex-loop 10 60 improve flaky plan-run tests",
+            ],
+            common_failures=[
+                "Bad arguments: use `!codex-loop <minutes> [interval-seconds] <task>`.",
+                "Loop budget too small: raise the minutes or interval if Codex times out before useful work is recorded.",
+            ],
+            related_commands=["!codex", "!codex-status", "!plan-run"],
+            aliases=[],
+            group="codex",
+        ),
+    }
+
+
+def resolve_command_help_entry(topic: str) -> Optional[CommandHelpEntry]:
+    registry = build_command_help_registry()
+    normalized = normalize_command_name(topic)
+    for entry in registry.values():
+        names = [entry.name, *entry.aliases]
+        if normalized in (normalize_command_name(item) for item in names):
+            return entry
+    return None
+
+
+def format_command_help(entry: CommandHelpEntry) -> str:
+    lines = [
+        f"Command: !{entry.name}",
+        f"What it does: {entry.description}",
+        "Required arguments:",
+        format_help_list(entry.required_args or ["None"]),
+        "Optional flags:",
+        format_help_list(entry.optional_flags or ["None"]),
+        "Examples:",
+        format_help_list(entry.examples or ["None"]),
+        "Common failure modes:",
+        format_help_list(entry.common_failures or ["None"]),
+        "Related commands:",
+        format_help_list(entry.related_commands or ["None"]),
+    ]
+    if entry.aliases:
+        lines.extend(["Aliases:", format_help_list([f"!{alias}" for alias in entry.aliases])])
+    return "\n".join(lines)
+
+
+def format_command_group_help(group: CommandHelpGroup) -> str:
+    registry = build_command_help_registry()
+    lines = [
+        f"Command group: {group.title}",
+        group.description,
+        "Commands:",
+    ]
+    for command_name in group.commands:
+        entry = registry[command_name]
+        aliases = f" (aliases: {', '.join('!' + alias for alias in entry.aliases)})" if entry.aliases else ""
+        lines.append(f"- !{entry.name}: {entry.description}{aliases}")
+    lines.extend(
+        [
+            "Examples:",
+            "- !help",
+            f"- !help {group.commands[0]}",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def format_help_overview() -> str:
+    groups = build_command_help_groups()
+    lines = ["Available command groups"]
+    for group in groups.values():
+        commands = ", ".join(f"!{command_name}" for command_name in group.commands)
+        lines.append(f"- {group.title}: {group.description}")
+        lines.append(f"  Commands: {commands}")
+    lines.extend(
+        [
+            "",
+            "Try:",
+            "- !help plan-run",
+            "- !help codex",
+            "- !command-help delegate",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def run_help_command(topic: str = "") -> str:
+    normalized = normalize_command_name(topic)
+    if not normalized:
+        return format_help_overview()
+
+    entry = resolve_command_help_entry(normalized)
+    if entry:
+        return format_command_help(entry)
+
+    groups = build_command_help_groups()
+    if normalized in groups:
+        return format_command_group_help(groups[normalized])
+
+    raise ValueError(f"Unknown help topic: {topic}")
+
+
+def extract_command_mentions(text: str) -> list[str]:
+    mentions = re.findall(r"!(?:[a-z0-9]+(?:-[a-z0-9]+)*)", text.lower())
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for mention in mentions:
+        name = normalize_command_name(mention)
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        normalized.append(name)
+    return normalized
+
+
+def infer_help_topic_from_question(question: str) -> Optional[str]:
+    lowered = question.lower()
+    keyword_map = [
+        ("plan-run", ["plan-run", "timeout", "resume", "max iterations", "until complete", "retry limit"]),
+        ("plan-create", ["plan-create", "create plan", "stored plan"]),
+        ("plan-list", ["plan-list", "list plans"]),
+        ("plan-show", ["plan-show", "show plan"]),
+        ("plan-status", ["plan-status", "plan status"]),
+        ("plan-board", ["plan-board", "inbox", "plan board"]),
+        ("delegate", ["delegate"]),
+        ("usage", ["usage", "token counts"]),
+        ("codex-loop", ["codex-loop", "loop"]),
+        ("codex-status", ["codex-status"]),
+        ("codex", ["codex command", "codex commands", "!codex", "codex cli"]),
+    ]
+    for topic, keywords in keyword_map:
+        if any(keyword in lowered for keyword in keywords):
+            return topic
+    return None
+
+
+def maybe_answer_command_question(question: str) -> Optional[str]:
+    lowered = question.lower()
+    registry = build_command_help_registry()
+    help_keywords = ("command", "commands", "argument", "arguments", "flag", "flags", "option", "options", "help")
+    command_mentions = [name for name in extract_command_mentions(question) if name in registry]
+
+    if "available commands" in lowered or "what commands" in lowered or "command groups" in lowered:
+        return format_help_overview()
+
+    if command_mentions:
+        entry = registry[command_mentions[0]]
+        if "commands" in lowered and len(command_mentions) == 1:
+            groups = build_command_help_groups()
+            if entry.group in groups:
+                return format_command_group_help(groups[entry.group])
+        return format_command_help(entry)
+
+    inferred = infer_help_topic_from_question(question)
+    if inferred:
+        return format_command_help(registry[inferred])
+
+    if any(keyword in lowered for keyword in help_keywords):
+        return format_help_overview()
+
+    return None
 
 
 def refresh_plan_runtime_metadata(plan_state: "PlanState", active_step: Optional["PlanStep"] = None) -> None:
@@ -1524,18 +2056,22 @@ def format_plan_run_progress(
     plan_state: PlanState,
     active_step: Optional[PlanStep],
     iteration: int,
+    elapsed_seconds: float = 0.0,
     run_dir: Optional[Path] = None,
 ) -> str:
+    refresh_plan_runtime_metadata(plan_state, active_step)
     lines = [
-        "Plan run progress",
-        f"Plan: {plan_state.id}",
+        f"Plan run: {plan_state.id}",
         f"Status: {plan_state.status}",
-        f"Progress: {render_progress_bar(plan_state.completed_steps(), plan_state.total_steps())} "
+        f"Progress: {render_progress_bar(plan_state.completed_steps(), plan_state.total_steps(), width=10)} "
         f"({plan_state.completed_steps()}/{plan_state.total_steps()})",
+        f"Elapsed: {format_duration_compact(elapsed_seconds)}",
         f"Iteration: {iteration}",
     ]
     if active_step:
-        lines.append(f"Current: {active_step.id} [{active_step.status}] {active_step.title}")
+        step_number = plan_state.steps.index(active_step) + 1 if active_step in plan_state.steps else 0
+        lines.append(f"Step: {step_number}/{plan_state.total_steps()} {active_step.id} [{active_step.status}]")
+        lines.append(f"Task: {active_step.title}")
         if active_step.retry_count:
             lines.append(f"Retries: {active_step.retry_count}")
         if active_step.timeout_count:
@@ -1543,22 +2079,91 @@ def format_plan_run_progress(
         if active_step.notes:
             lines.append(f"Notes: {active_step.notes}")
     if run_dir:
-        lines.extend(["", f"Artifacts: {run_dir}"])
+        lines.append(f"Artifacts: {run_dir}")
+    return "\n".join(lines)
+
+
+def format_plan_run_start(plan_state: PlanState, run_dir: Path, options: PlanRunOptions) -> str:
+    refresh_plan_runtime_metadata(plan_state)
+    lines = [
+        "Stored plan run started",
+        f"Plan ID: {plan_state.id}",
+        f"Plan title: {plan_state.title}",
+        f"Steps: {plan_state.total_steps()}",
+        f"Mode: {options.mode_label()}",
+        f"Timeout: {options.timeout_seconds}s",
+        f"Max iterations: {options.max_iterations}",
+        f"Continue on timeout: {'yes' if options.continue_on_timeout else 'no'}",
+        f"Retry limit: {options.retry_limit}",
+    ]
+    if options.max_minutes is not None:
+        lines.append(f"Run window: {options.max_minutes} minute(s)")
+    lines.extend(
+        [
+            f"Command: !plan-run {plan_state.id} "
+            f"{'--until-complete ' if options.until_complete else '--single-step '}"
+            f"--timeout {options.timeout_seconds} --max-iterations {options.max_iterations}",
+            f"Run artifacts: {run_dir}",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def format_plan_step_result_checkpoint(
+    plan_state: PlanState,
+    active_step: PlanStep,
+    iteration: int,
+    elapsed_seconds: float,
+    parsed: dict,
+    raw_result: str,
+) -> str:
+    refresh_plan_runtime_metadata(plan_state, active_step)
+    step_number = plan_state.steps.index(active_step) + 1 if active_step in plan_state.steps else 0
+    lines = [
+        f"Step checkpoint: {plan_state.id}",
+        f"Step: {step_number}/{plan_state.total_steps()} {active_step.id} [{active_step.status}]",
+        f"Task: {active_step.title}",
+        f"Progress: {render_progress_bar(plan_state.completed_steps(), plan_state.total_steps(), width=10)} "
+        f"({plan_state.completed_steps()}/{plan_state.total_steps()})",
+        f"Elapsed: {format_duration_compact(elapsed_seconds)}",
+        f"Iteration: {iteration}",
+        f"Summary: {summarize_plan_result(parsed.get('work_completed') or raw_result)}",
+        f"Files changed: {summarize_display_list(parsed.get('files_changed', []))}",
+        f"Tests: {summarize_display_list(parsed.get('tests_run', []))}",
+    ]
+    next_action = parsed.get("next_step_recommendation", "").strip()
+    if next_action:
+        lines.append(f"Next: {next_action}")
+    error_text = active_step.last_error or plan_state.last_error
+    if error_text:
+        lines.append(f"Error: {error_text}")
+    if active_step.run_artifact_dir:
+        lines.append(f"Step artifacts: {active_step.run_artifact_dir}")
     return "\n".join(lines)
 
 
 def build_plan_run_summary(plan_state: PlanState, run_dir: Path, iterations: int, reason: str) -> str:
     refresh_plan_runtime_metadata(plan_state)
+    failed_or_timed_out = [
+        f"{step.id}:{step.status}"
+        for step in plan_state.steps
+        if step.status in {"failed", "timed_out", "blocked"}
+    ]
     return "\n".join(
         [
             "Plan run finished.",
             f"Reason: {reason}",
             f"Final status: {plan_state.status}",
             f"Iterations: {iterations}",
+            f"Completed steps: {plan_state.completed_steps()}/{plan_state.total_steps()}",
+            f"Failed/timed out: {', '.join(failed_or_timed_out) if failed_or_timed_out else 'None'}",
             "",
             format_plan_detail(plan_state, run_dir.parent.parent if run_dir.parent.name == "runs" else None),
             "",
             f"Run artifacts: {run_dir}",
+            f"Next: `!plan-show {plan_state.id}`",
+            f"Resume: `!plan-run {plan_state.id} --resume`",
+            f"Status: `!plan-status {plan_state.id}`",
         ]
     )
 
@@ -1607,6 +2212,9 @@ def run_plan_until_complete(
     plan_state.last_iteration_count = 0
     refresh_plan_runtime_metadata(plan_state)
     write_plan_state(plan_dir, plan_state)
+    run_started_at = time.time()
+    if progress_callback:
+        progress_callback(format_plan_run_start(plan_state, run_dir, options))
     deadline = time.time() + max_minutes * 60 if max_minutes is not None else None
     iterations = 0
     stop_reason = "all steps complete"
@@ -1648,7 +2256,15 @@ def run_plan_until_complete(
         reconcile_plan_status(plan_state, active_step)
         write_plan_state(plan_dir, plan_state)
         if progress_callback:
-            progress_callback(format_plan_run_progress(plan_state, active_step, iterations, run_dir))
+            progress_callback(
+                format_plan_run_progress(
+                    plan_state,
+                    active_step,
+                    iterations,
+                    elapsed_seconds=max(0.0, time.time() - run_started_at),
+                    run_dir=run_dir,
+                )
+            )
 
         repo_snapshot = get_repo_snapshot(workdir)
         prompt = build_plan_step_prompt(plan_state, active_step, repo_snapshot)
@@ -1766,7 +2382,16 @@ def run_plan_until_complete(
 
         write_plan_state(plan_dir, plan_state)
         if progress_callback:
-            progress_callback(format_plan_run_progress(plan_state, active_step, iterations, run_dir))
+            progress_callback(
+                format_plan_step_result_checkpoint(
+                    plan_state,
+                    active_step,
+                    iterations,
+                    elapsed_seconds=max(0.0, time.time() - run_started_at),
+                    parsed=parsed,
+                    raw_result=raw_result,
+                )
+            )
 
         if plan_state.status in {"blocked", "cancelled"}:
             break
@@ -2993,6 +3618,9 @@ def parse_plan_run_command(user_text: str) -> PlanRunOptions:
             options.continue_on_timeout = False
         elif token == "--single-step":
             options.until_complete = False
+        elif token == "--resume":
+            options.until_complete = True
+            options.continue_on_timeout = True
         else:
             raise ValueError(f"Unknown `!plan-run` option: {token}")
         index += 1
@@ -3119,6 +3747,33 @@ async def send_text_response(channel, text: str) -> None:
         await channel.send(f"```text\n{chunk}\n```")
 
 
+def render_discord_code_block(text: str) -> Optional[str]:
+    wrapped = f"```text\n{text}\n```"
+    if len(wrapped) > DISCORD_MESSAGE_LIMIT:
+        return None
+    return wrapped
+
+
+async def send_or_update_status_message(channel, status_message: Optional[object], text: str) -> Optional[object]:
+    rendered = render_discord_code_block(text)
+    if rendered is None:
+        await send_text_response(channel, text)
+        return status_message
+
+    if status_message is not None and hasattr(status_message, "edit"):
+        try:
+            await status_message.edit(content=rendered)
+            return status_message
+        except Exception:
+            pass
+
+    try:
+        return await channel.send(rendered)
+    except Exception:
+        await send_text_response(channel, text)
+        return status_message
+
+
 async def run_codex_loop_with_updates(channel, prompt: str, minutes: float, interval_seconds: int) -> str:
     loop = asyncio.get_running_loop()
     progress_queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
@@ -3151,11 +3806,12 @@ async def run_plan_with_updates(channel, user_text: str) -> str:
         loop.call_soon_threadsafe(progress_queue.put_nowait, message)
 
     async def relay_progress() -> None:
+        status_message: Optional[object] = None
         while True:
             message = await progress_queue.get()
             if message is None:
                 return
-            await send_text_response(channel, message)
+            status_message = await send_or_update_status_message(channel, status_message, message)
 
     relay_task = asyncio.create_task(relay_progress())
 
@@ -3256,6 +3912,18 @@ def create_client() -> discord.Client:
         if message.channel.name not in ALLOWED_CHANNELS:
             return
 
+        if message.content.startswith("!command-help") or message.content.startswith("!help"):
+            command = "!command-help" if message.content.startswith("!command-help") else "!help"
+            user_text = message.content.replace(command, "", 1).strip()
+
+            try:
+                help_output = await asyncio.to_thread(run_help_command, user_text)
+                await send_text_response(message.channel, help_output)
+            except Exception as e:
+                await message.channel.send(f"Help error: `{e}`")
+
+            return
+
         if message.content.startswith("!health") or message.content.startswith("!status"):
             await message.channel.send("Checking bot health...")
 
@@ -3351,8 +4019,6 @@ def create_client() -> discord.Client:
                     "[--max-iterations <number>] [--continue-on-timeout] [--retry-limit <number>]`."
                 )
                 return
-
-            await message.channel.send("Running stored plan with Codex...")
 
             try:
                 plan_output = await run_plan_with_updates(message.channel, user_text)
@@ -3509,6 +4175,12 @@ def create_client() -> discord.Client:
         await message.channel.typing()
 
         try:
+            local_help = await asyncio.to_thread(maybe_answer_command_question, user_text)
+            if local_help:
+                for chunk in split_for_discord(local_help):
+                    await message.channel.send(chunk)
+                return
+
             reply = await asyncio.to_thread(ask_ollama, user_text)
             for chunk in split_for_discord(reply):
                 await message.channel.send(chunk)

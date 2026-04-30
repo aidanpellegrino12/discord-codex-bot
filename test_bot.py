@@ -417,6 +417,131 @@ class BotCommandTests(unittest.TestCase):
         self.assertTrue(options.until_complete)
         self.assertTrue(options.continue_on_timeout)
 
+    def test_parse_plan_run_command_supports_resume_alias(self):
+        options = bot.parse_plan_run_command("P001 --resume")
+
+        self.assertEqual(options.plan_id, "P001")
+        self.assertTrue(options.until_complete)
+        self.assertTrue(options.continue_on_timeout)
+
+    def test_run_help_command_lists_command_groups(self):
+        output = bot.run_help_command()
+
+        self.assertIn("Available command groups", output)
+        self.assertIn("Planning and tracked work", output)
+        self.assertIn("Codex execution", output)
+
+    def test_run_help_command_for_plan_run_includes_flags_and_examples(self):
+        output = bot.run_help_command("plan-run")
+
+        self.assertIn("Command: !plan-run", output)
+        self.assertIn("--timeout <seconds>", output)
+        self.assertIn("--resume", output)
+        self.assertIn("!plan-run P001 --until-complete --timeout 300 --max-iterations 10", output)
+
+    def test_run_help_command_for_codex_describes_command(self):
+        output = bot.run_help_command("codex")
+
+        self.assertIn("Command: !codex", output)
+        self.assertIn("Run Codex once", output)
+        self.assertIn("!codex-status", output)
+
+    def test_format_plan_run_start_includes_core_run_settings(self):
+        plan = bot.PlanState(
+            id="P001",
+            title="Improve Discord tracking",
+            task="Improve Discord tracking",
+            steps=[bot.PlanStep(id="step-01", title="Inspect current implementation")],
+        )
+        options = bot.PlanRunOptions(
+            plan_id="P001",
+            timeout_seconds=300,
+            max_iterations=10,
+            until_complete=True,
+            continue_on_timeout=True,
+            retry_limit=2,
+        )
+
+        output = bot.format_plan_run_start(plan, Path(r"C:\tmp\plan-run"), options)
+
+        self.assertIn("Stored plan run started", output)
+        self.assertIn("Plan ID: P001", output)
+        self.assertIn("Plan title: Improve Discord tracking", output)
+        self.assertIn("Mode: until-complete", output)
+        self.assertIn("Timeout: 300s", output)
+        self.assertIn("Max iterations: 10", output)
+        self.assertIn("Run artifacts: C:\\tmp\\plan-run", output)
+
+    def test_format_plan_step_result_checkpoint_includes_summary_files_and_tests(self):
+        step = bot.PlanStep(
+            id="step-01",
+            title="Inspect current implementation",
+            status="done",
+            run_artifact_dir=r"C:\tmp\plan-run\iteration-01",
+        )
+        plan = bot.PlanState(
+            id="P001",
+            title="Improve Discord tracking",
+            task="Improve Discord tracking",
+            status="todo",
+            steps=[step],
+            last_error="",
+        )
+        parsed = {
+            "work_completed": "Inspected command flow and updated handlers.",
+            "files_changed": ["bot.py", "test_bot.py"],
+            "tests_run": [".venv\\Scripts\\python.exe -m unittest test_bot.py -v"],
+            "next_step_recommendation": "Move to implementation.",
+        }
+
+        output = bot.format_plan_step_result_checkpoint(
+            plan,
+            step,
+            iteration=1,
+            elapsed_seconds=42,
+            parsed=parsed,
+            raw_result=parsed["work_completed"],
+        )
+
+        self.assertIn("Step checkpoint: P001", output)
+        self.assertIn("Step: 1/1 step-01 [done]", output)
+        self.assertIn("Summary: Inspected command flow and updated handlers.", output)
+        self.assertIn("Files changed: bot.py, test_bot.py", output)
+        self.assertIn("Tests: .venv\\Scripts\\python.exe -m unittest test_bot.py -v", output)
+        self.assertIn("Next: Move to implementation.", output)
+
+    def test_send_or_update_status_message_edits_existing_message_when_possible(self):
+        class Message:
+            def __init__(self):
+                self.edits = []
+
+            async def edit(self, content):
+                self.edits.append(content)
+
+        class Channel:
+            def __init__(self):
+                self.sent = []
+
+            async def send(self, content):
+                self.sent.append(content)
+                return Message()
+
+        channel = Channel()
+
+        status_message = asyncio.run(bot.send_or_update_status_message(channel, None, "first"))
+        updated_message = asyncio.run(bot.send_or_update_status_message(channel, status_message, "second"))
+
+        self.assertIs(updated_message, status_message)
+        self.assertEqual(len(channel.sent), 1)
+        self.assertEqual(len(status_message.edits), 1)
+
+    def test_maybe_answer_command_question_uses_group_help_for_codex_commands(self):
+        output = bot.maybe_answer_command_question("what are the !codex commands and what do they do")
+
+        self.assertIsNotNone(output)
+        self.assertIn("Command group: Codex execution", output)
+        self.assertIn("!codex-loop", output)
+
     def test_parse_plan_step_result_reads_json(self):
         result = bot.parse_plan_step_result(
             json.dumps(
@@ -471,7 +596,7 @@ class BotCommandTests(unittest.TestCase):
         self.assertEqual(loaded.status, "todo")
         self.assertIn("Plan run finished.", summary)
         self.assertTrue(progress_updates)
-        self.assertIn("Plan run progress", progress_updates[0])
+        self.assertIn("Stored plan run started", progress_updates[0])
 
     @patch("bot.get_repo_snapshot")
     @patch("bot.run_codex_prompt")
@@ -903,7 +1028,7 @@ class BotCommandTests(unittest.TestCase):
         channel = Channel()
         message = Message(channel)
         client = bot.create_client()
-        client._connection.user = object()
+        client._connection.user = type("User", (), {"id": 123})()
 
         snapshot = bot.CodexExecutionState(
             task_description="Add retry logic",
@@ -920,6 +1045,121 @@ class BotCommandTests(unittest.TestCase):
         self.assertEqual(len(channel.messages), 1)
         self.assertIn("🧠 Codex Status", channel.messages[0])
         self.assertIn("* Step: 2/5 - Applying changes", channel.messages[0])
+
+    def test_help_command_routes_to_registry_output(self):
+        class Channel:
+            def __init__(self):
+                self.name = "ai-chat"
+                self.messages = []
+
+            async def send(self, message):
+                self.messages.append(message)
+
+        class Message:
+            def __init__(self, channel):
+                self.author = object()
+                self.channel = channel
+                self.content = "!help"
+                self.mentions = []
+
+        channel = Channel()
+        message = Message(channel)
+        client = bot.create_client()
+        client._connection.user = type("User", (), {"id": 123})()
+
+        asyncio.run(client.on_message(message))
+
+        self.assertEqual(len(channel.messages), 1)
+        self.assertIn("Available command groups", channel.messages[0])
+
+    def test_help_command_for_plan_run_routes_to_registry_output(self):
+        class Channel:
+            def __init__(self):
+                self.name = "ai-chat"
+                self.messages = []
+
+            async def send(self, message):
+                self.messages.append(message)
+
+        class Message:
+            def __init__(self, channel):
+                self.author = object()
+                self.channel = channel
+                self.content = "!help plan-run"
+                self.mentions = []
+
+        channel = Channel()
+        message = Message(channel)
+        client = bot.create_client()
+        client._connection.user = type("User", (), {"id": 123})()
+
+        asyncio.run(client.on_message(message))
+
+        self.assertEqual(len(channel.messages), 1)
+        self.assertIn("Command: !plan-run", channel.messages[0])
+        self.assertIn("--timeout <seconds>", channel.messages[0])
+
+    def test_ask_about_plan_run_uses_local_registry_before_ollama(self):
+        class Channel:
+            def __init__(self):
+                self.name = "ai-chat"
+                self.messages = []
+
+            async def send(self, message):
+                self.messages.append(message)
+
+            async def typing(self):
+                return None
+
+        class Message:
+            def __init__(self, channel):
+                self.author = object()
+                self.channel = channel
+                self.content = "!ask can you tell me the arguments that are used in !plan-run"
+                self.mentions = []
+
+        channel = Channel()
+        message = Message(channel)
+        client = bot.create_client()
+        client._connection.user = type("User", (), {"id": 123})()
+
+        with patch("bot.ask_ollama") as mock_ask_ollama:
+            asyncio.run(client.on_message(message))
+
+        mock_ask_ollama.assert_not_called()
+        self.assertTrue(channel.messages)
+        self.assertIn("Command: !plan-run", channel.messages[0])
+
+    def test_ask_about_codex_commands_uses_local_registry_before_ollama(self):
+        class Channel:
+            def __init__(self):
+                self.name = "ai-chat"
+                self.messages = []
+
+            async def send(self, message):
+                self.messages.append(message)
+
+            async def typing(self):
+                return None
+
+        class Message:
+            def __init__(self, channel):
+                self.author = object()
+                self.channel = channel
+                self.content = "!ask what are the !codex commands and what do they do"
+                self.mentions = []
+
+        channel = Channel()
+        message = Message(channel)
+        client = bot.create_client()
+        client._connection.user = type("User", (), {"id": 123})()
+
+        with patch("bot.ask_ollama") as mock_ask_ollama:
+            asyncio.run(client.on_message(message))
+
+        mock_ask_ollama.assert_not_called()
+        self.assertTrue(channel.messages)
+        self.assertIn("Command group: Codex execution", channel.messages[0])
 
     def test_summarize_iteration_for_discord_is_compact(self):
         summary = bot.summarize_iteration_for_discord(
